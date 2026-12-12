@@ -33,7 +33,11 @@ flowchart TB
 
 验收允许写入时，`PASS`、`FAIL`、`INCOMPLETE` 均记录在 `tests/test-report.md`。仅要求验收时止于结论。任务已授权继续处理时，设计缺项由 architect 补齐并交用户重审，实现或测试缺陷由 developer 修复并自测，新版本再交新的独立 validator 复验。
 
-**提交前检查。** 设计时列明关键反例，开发时用持久断言验证并逐步自审。validator 默认检查本轮工作树，明确只提交暂存内容时核对暂存版本，避免漏交依赖或用未暂存的修复证明通过。也可按指定提交或 PR 评审。局部结论只覆盖声明范围，整份交付需核对全部差异和跨模块行为。详见 [validator 用法](plugins/inspector/skills/validator/README.md)。
+**按风险审查。** validator 先从原始要求独立推导反例，再读设计、实现和测试。小改动可以单批核查，涉及权限、删除、并发、升级恢复等风险时按需加载[专项检查](plugins/inspector/skills/validator/references/review/index.md)。正式验收仍执行完整单元回归和适用的集成验证。大型修复可依据[实际影响和文件指纹](plugins/inspector/skills/validator/references/change-review.md#增量复验)复用未受影响的静态审查证据，旧发现逐项复验。
+
+**需求与修复。** 从原始需求逐项核对设计、实现、测试和独立验收。跨阶段任务可用[交付追踪](shared/references/delivery.md)保存临时进度。原授权内的问题由开发者修复、自测并重新交验，设计变更仍需用户审核。连续两次处理同一问题而无新进展时，保留证据，查清根因再恢复。
+
+**提交前检查。** 设计时列明关键反例，开发时用持久断言验证并逐步自审。validator 默认检查本轮工作树，明确只提交暂存内容时核对暂存版本，避免漏交依赖或用未暂存的修复证明通过。也可按指定提交或 PR 评审。局部结论只覆盖声明范围，整份交付需核对全部差异和跨模块行为。常规评审通过[协调器](plugins/inspector/skills/validator/references/coordinator.md)获取变更、记录证据、恢复中断并核对报告。详见 [validator 用法](plugins/inspector/skills/validator/README.md)。
 
 ## 安装
 
@@ -83,6 +87,15 @@ sh "$skill_dir/scripts/run" --no-install --ensure
 
 第一条允许初始化，第二条只检查。没有 `sh` 的 Windows 环境可用 `py -3 -I -B "<skill目录>/scripts/run.py" --ensure`。直接运行原始 `.py` 工具不会触发自动安装。实际入口见各 skill 说明，仓库维护者另见[验证指南](scripts/README.md)。
 
+### 查看与回收
+
+```sh
+sh "$skill_dir/scripts/run" --status
+sh "$skill_dir/scripts/run" --prune
+```
+
+`--status` 列出受管环境、版本与文件占用。`--prune` 只预览，确需清理时再运行 `--prune --apply`。每份依赖锁保留当前环境与上一可用环境，跳过运行中的环境及无法确认归属的目录。直接用环境中的解释器执行任务时，须自行确认已结束后再清理。重建用 `--rebuild`。旧锁、无标记旧环境和下载缓存不会被整批删除。禁止写入时只查询，指定外部解释器时不重建或清理。
+
 ## 使用
 
 | 插件 | 调用入口 | 用途 |
@@ -91,3 +104,17 @@ sh "$skill_dir/scripts/run" --no-install --ensure
 | [engineer](plugins/engineer/README.md) | `/engineer:developer` | 按设计实现或修复代码，编写测试、自测并交验。 |
 | [engineer](plugins/engineer/README.md) | `/engineer:discover-skills` | 将项目已有的 skill 注册到指定宿主。 |
 | [inspector](plugins/inspector/README.md) | `/inspector:validator` | 审查已有实现，执行独立技术验收或按要求复核。 |
+
+## 按需调用
+
+```text
+/designer:architect 为订单查询增加按店铺过滤功能，先给设计和可验证的用例
+/engineer:developer 按已审核的本版设计开发、自测并独立交验，发现实现缺陷时继续修复
+/inspector:validator 只复核这次工作树变更，不改报告
+```
+
+单次小修直接核对适用契约和反例。多项交付、跨阶段或中断恢复时，再展开跟踪记录和对应分支。只读任务不写临时状态。
+
+## 维护与质量基准
+
+[共享文件同步与离线验证](scripts/README.md)由本地驱动和仓库的 [CI](.github/workflows/quality.yml) 执行，不自动调用模型。另有[模型质量基准](scripts/quality/benchmark.md)，可按场景试跑或在授权后进行完整对照。[配对比较](scripts/quality/benchmark.md#离线对比)同时报告质量变化、输入与缓存、输出、工具次数和耗时。端到端比较将返工与失败计入成功交付成本。

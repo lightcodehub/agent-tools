@@ -1,4 +1,5 @@
 """Offline, isolated CLI checks for inventory, locations, review and re-review."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -67,6 +68,8 @@ class Changes(unittest.TestCase):
         ledger = self.check(1)
         self.assertFalse(ledger["integrated"])
         result = dict(ledger_sha256=ledger["ledger_sha256"], basis="fixture",
+                      counterexamples=[dict(trigger="bad input", expected="reject",
+                                            evidence="app:1", status="checked")],
                       evidence="app:1", resolutions={}, findings=[])
         result.update(overrides)
         self.write("integration.json", result)
@@ -197,6 +200,235 @@ class Changes(unittest.TestCase):
         self.batch(findings=[self.issue()])
         self.integrate()
         self.assertEqual(self.check(1)["blocking"], 1)
+
+    def test_counterexamples(self):
+        self.batch()
+        final = self.integrate(counterexamples=[])
+        self.assertIn("counterexamples", self.check(2))
+        case = dict(trigger="rejected request", expected="nothing written", evidence="app:1", status="confirmed")
+        final["counterexamples"] = [case]
+        self.write("integration.json", final)
+        self.assertIn("finding", self.check(2))
+        case["status"] = "blocked"
+        self.write("integration.json", final)
+        self.assertEqual(self.check(1)["blocked"], ["counterexample.1"])
+
+    def reusable_batch(self, deps):
+        batch = self.call("--batch", "b0001")
+        reviews = [dict(units=[u["id"]], status="checked", basis="independent behavior", evidence=u["path"] + ":1",
+                        dependencies=deps.get(u["path"], []), dependency_basis="reviewed entry and callers")
+                   for u in batch["units"]]
+        self.batch(reviews=reviews)
+
+    def prepare_recheck(self, old, recheck=()):
+        prev, impact = self.root / "prior.json", self.root / "impact.json"
+        prev.write_text(json.dumps(old))
+        current = self.call()
+        impact.write_text(json.dumps(dict(plan_sha256=current["plan_sha256"],
+                                         previous_sha256=old["result_sha256"],
+                                         basis="verified caller graph", recheck=recheck)))
+        self.receipts = self.root / "next"
+        self.receipts.mkdir(exist_ok=True)
+        self.mode.extend(["--reuse", str(impact), "--previous", str(prev)])
+        self.stage = []
+
+    def test_reuse_filter_and_integration(self):
+        (self.repo / "other").write_text("reviewed")
+        self.reusable_batch({"other": ["config"]})
+        self.integrate()
+        old = self.check()
+        (self.repo / "app").write_text("now fixed")
+        (self.repo / "aaa").write_text("changes numbering")
+        self.prepare_recheck(old)
+        plan = self.call()
+        self.assertEqual(plan["reuse"]["files"], ["other"])
+        self.assertEqual([u["path"] for u in plan["batches"][0]["units"]], ["aaa", "app"])
+        self.assertEqual(self.call("--summary")["reused_units"], 1)
+        self.assertFalse(self.check(1)["integrated"])
+        self.batch()
+        self.integrate()
+        result = self.check()
+        self.assertEqual(result["reviewed_units_required"], 2)
+        self.assertEqual(result["static_evidence"]["other"], old["static_evidence"]["other"])
+        (self.repo / "config").write_text("new")
+        self.assertIn("impact", self.check(2))
+
+    def test_transitive_dependencies_and_manual_scope(self):
+        (self.repo / "bridge").write_text("service")
+        (self.repo / "isolated").write_text("separate")
+        self.reusable_batch({"app": ["bridge"], "bridge": ["test"]})
+        self.integrate()
+        old = self.check()
+        (self.repo / "test").write_text("replacement")
+        self.prepare_recheck(old, ["isolated"])
+        plan = self.call()
+        self.assertEqual(plan["reuse"]["files"], [])
+        self.assertEqual({u["path"] for b in plan["batches"] for u in b["units"]},
+                         {"app", "bridge", "test", "isolated"})
+        self.assertEqual(self.check(1)["missing"], ["b0001", "b0002"])
+
+    def test_old_finding_excludes_file_and_needs_disposition(self):
+        (self.repo / "other").write_text("independent")
+        self.reusable_batch({})
+        self.integrate(findings=[self.issue()])
+        old = self.check(1)
+        self.prepare_recheck(old)
+        self.assertEqual(self.call()["reuse"]["files"], ["other"])
+        self.batch()
+        self.integrate()
+        self.assertIn("resolve", self.check(2))
+
+    def test_no_automatic_reuse_and_explicit_input(self):
+        extra = self.repo / "build/input"
+        extra.parent.mkdir()
+        extra.write_text("first")
+        self.mode += ["--input", "build/input"]
+        self.reusable_batch({})
+        self.integrate()
+        old = self.check()
+        self.prepare_recheck(old)
+        self.assertFalse(self.call()["batches"])
+        self.assertFalse(self.check(1)["coverage_complete"])
+        self.integrate()
+        self.assertTrue(self.check()["coverage_complete"])
+        self.mode = self.mode[:3]
+        extra.write_text("next")
+        self.prepare_recheck(old)
+        self.assertTrue(self.call()["reuse"]["fallback"])
+        self.assertTrue(self.call()["batches"])
+
+    def test_committed_reuse_and_baseline_change(self):
+        self.git("add", "app")
+        self.commit()
+        self.base, self.mode = "HEAD~1", ["--head", "HEAD"]
+        self.reusable_batch({"app": ["test"]})
+        self.integrate()
+        old = self.check()
+        (self.repo / "other").write_text("new")
+        self.git("add", "other")
+        self.commit()
+        self.base = "HEAD~2"
+        self.prepare_recheck(old)
+        self.assertEqual(self.call()["reuse"]["files"], ["app"])
+        self.mode, self.base = ["--head", "HEAD"], "HEAD~1"
+        self.prepare_recheck(old)
+        self.assertTrue(self.call()["reuse"]["fallback"])
+
+    def test_index_reuse_never_carries_test_result(self):
+        self.git("add", "app")
+        self.mode = ["--index"]
+        self.reusable_batch({"app": ["config"]})
+        self.integrate(candidate_status="tested", candidate_evidence="index copy")
+        old = self.check()
+        self.prepare_recheck(old)
+        self.assertFalse(self.call()["batches"])
+        self.integrate()
+        self.assertIn("candidate_evidence", self.check(2))
+
+    def test_rule_and_dependency_drift(self):
+        # A partial stage of an unchanged dependency changes the review boundary.
+        (self.repo / "config").write_text("staged-1")
+        self.git("add", "config")
+        (self.repo / "config").write_text("setting\n")
+        self.mode += ["--path", "app"]
+        self.reusable_batch({"app": ["config"]})
+        self.integrate()
+        old = self.check()
+        (self.repo / "config").write_text("staged-2")
+        self.git("add", "config")
+        (self.repo / "config").write_text("setting\n")
+        self.prepare_recheck(old)
+        self.assertTrue(self.call()["reuse"]["fallback"])
+        self.assertEqual(self.check(1)["previous_sha256"], old["result_sha256"])
+
+    def test_extra_symlink_is_not_a_fingerprint(self):
+        (self.repo / "build").mkdir()
+        (self.repo / "build/local").symlink_to("../config")
+        self.assertIn("real file", self.call("--input", "build/local", code=2))
+
+    def test_index_stable_through_reconciliation(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import change_review
+        from argparse import Namespace
+
+        self.git("add", "app")
+        self.mode = ["--index"]
+        self.reusable_batch({"app": ["config"]})
+        self.integrate(candidate_status="tested", candidate_evidence="index copy")
+        args = Namespace(root=self.repo, base="HEAD", index=True, worktree=False, head=None, path=[], input=[])
+        snapshot = change_review.Snapshot(self.repo)
+        plan, _ = change_review.inventory(args, snapshot)
+        (self.repo / "config").write_text("concurrent")
+        self.git("add", "config")
+        with self.assertRaisesRegex(ValueError, "index changed"):
+            change_review.reconcile(plan, self.receipts, None, snapshot, {})
+
+    def test_rule_change_disables_reuse(self):
+        self.reusable_batch({})
+        self.integrate()
+        old = self.check()
+        old.pop("result_sha256")
+        old["version"]["rules_sha256"] = "outdated"
+        data = json.dumps(old, sort_keys=True, separators=(",", ":")).encode()
+        old["result_sha256"] = hashlib.sha256(data).hexdigest()
+        self.prepare_recheck(old)
+        plan = self.call()
+        self.assertIn("rules", plan["reuse"]["fallback"])
+        self.assertEqual(len(plan["batches"]), 1)
+
+    def test_large_delta_replays_only_unaffected_static_evidence(self):
+        # Deterministic, fully reviewable example: each provider returns its number.
+        feature = self.repo / "rates"
+        feature.mkdir()
+        for i in range(500):
+            (feature / f"r{i:03}.py").write_text(f"fee = {i}\n")
+        self.git("add", "rates")
+        self.commit()
+        self.mode, self.base = ["--head", "HEAD"], "HEAD~1"
+        initial = self.call()
+        self.assertEqual(initial["risk"]["level"], "complex")
+        self.assertEqual(initial["files"], 500)
+        for batch in initial["batches"]:
+            rows = []
+            for u in batch["units"]:
+                name = u["path"]
+                expected = int(Path(name).stem[1:])
+                self.assertEqual((self.repo / name).read_text(), f"fee = {expected}\n")
+                deps = ["rates/r000.py"] if expected == 10 else []
+                rows.append(dict(status="checked", units=[u["id"]], basis="fixed numeric fee",
+                                 evidence=f"{name}:1", dependencies=deps, dependency_basis="fixture contract"))
+            self.write(batch["id"]+".json", dict(plan_sha256=initial["plan_sha256"],
+                       batch=batch["id"], batch_sha256=batch["batch_sha256"],
+                       reviews=rows, findings=[], followups=[]))
+        self.integrate()
+        prior = self.check()
+        for i in range(5):
+            (feature / f"r{i:03}.py").write_text(f"fee = {i+1}\n")
+        self.git("add", "rates")
+        self.commit()
+        self.base = "HEAD~2"
+        self.prepare_recheck(prior, ["rates/r020.py"])
+        plan = self.call()
+        review = {u["path"] for b in plan["batches"] for u in b["units"]}
+        self.assertEqual(review, {f"rates/r{i:03}.py" for i in [0, 1, 2, 3, 4, 10, 20]})
+        self.assertEqual(len(plan["reuse"]["units"]), 493)
+        self.assertFalse(self.check(1)["coverage_complete"])
+        for batch in plan["batches"]:
+            rows = []
+            for unit in batch["units"]:
+                number = int(Path(unit["path"]).stem[1:])
+                value = number + (number < 5)
+                self.assertEqual((self.repo / unit["path"]).read_text(), f"fee = {value}\n")
+                rows.append(dict(units=[unit["id"]], basis="new rate", status="checked",
+                                 evidence=f"{unit['path']}:1"))
+            self.write(batch["id"]+".json", dict(plan_sha256=plan["plan_sha256"],
+                       batch=batch["id"], batch_sha256=batch["batch_sha256"],
+                       reviews=rows, findings=[], followups=[]))
+        self.integrate()
+        final = self.check()
+        self.assertEqual(final["units"], final["reviewed_units_required"] + len(final["reuse"]["units"]))
+        self.assertTrue(final["coverage_complete"])
 
 
 if __name__ == "__main__":

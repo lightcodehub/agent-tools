@@ -13,6 +13,8 @@ import sys
 
 sys.dont_write_bytecode = True
 from review_snapshot import Snapshot, digest, git, revision
+from review_risk import assess
+from review_reuse import apply, check_dependencies, reusable_evidence, rule_digest
 
 
 UNIT_BYTES = 16384
@@ -116,7 +118,7 @@ def chunks(body):
         start = end
 
 
-def inventory(args):
+def inventory(args, snapshot=None):
     root = args.root.resolve(strict=True)
     if git(root, "rev-parse", "--show-prefix").strip():
         raise ValueError("--root must be the repository root")
@@ -147,11 +149,9 @@ def inventory(args):
             revisions.insert(0, "--cached")
             version["head"] = "INDEX"
             version["not_in_index"] = delta
-            if paths:
-                # A staged consumer outside the focused patch can change test behavior.
-                version["index_sha256"] = digest(git(root, "ls-files", "--stage", "-z"))
     batches, contents = [], {}
-    Snapshot(root).bind(version, args.input, delta)
+    version["rules_sha256"] = rule_digest()
+    (snapshot or Snapshot(root)).bind(version, args.input, delta)
     if args.worktree and paths:
         delta = local_delta(root, paths)
     files = list(changes(root, revisions, paths, delta))
@@ -173,7 +173,12 @@ def inventory(args):
             batch["units"].append(unit)
             batch["bytes"] += len(part)
             contents[uid] = part
-    plan = dict(version=version, files=len(names), units=len(contents), batches=batches)
+    risk = assess(batches, contents)
+    if (risk["level"] == "small" and len(batches) > 1 and len(contents) <= 12
+            and sum(b["bytes"] for b in batches) <= BATCH_BYTES):
+        batches = [dict(id="b0001", method="mixed", bytes=sum(b["bytes"] for b in batches),
+                        units=[u for b in batches for u in b["units"]])]
+    plan = dict(version=version, files=len(names), units=len(contents), batches=batches, risk=risk)
     plan["plan_sha256"] = digest(plan)
     for batch in batches:
         batch["batch_sha256"] = digest(b"".join(contents[u["id"]] for u in batch["units"]))
@@ -261,6 +266,7 @@ def check_batch(batch, record, result, snapshot):
     pending = {u["id"] for u in batch["units"]}
     for review in record["reviews"]:
         require_text(review, "basis", "evidence")
+        check_dependencies(review)
         ids = review["units"]
         if not isinstance(ids, list) or not ids or review["status"] not in ("checked", "blocked"):
             raise ValueError(f"{bid}: invalid review")
@@ -303,39 +309,63 @@ def verify_prior(old, current):
         raise ValueError("prior integration findings are inconsistent")
 
 
-def reconcile(plan, directory, previous, snapshot):
+def check_examples(item, by_id, result):
+    examples = item.get("counterexamples")
+    if not isinstance(examples, list) or not examples:
+        raise ValueError("integration requires counterexamples with expectations and evidence")
+    for n, example in enumerate(examples, 1):
+        require_text(example, "trigger", "expected", "evidence")
+        status = example["status"]
+        if status == "blocked":
+            result["blocked"].append(f"counterexample.{n}")
+        elif status == "confirmed":
+            if example["finding"] not in by_id:
+                raise ValueError("confirmed counterexample needs a current finding")
+        elif status not in ("checked", "question", "not_applicable"):
+            raise ValueError("invalid counterexample status")
+
+
+def reconcile(plan, directory, old, snapshot, inherited, *, proposed=None, integration=None):
     expected = {b["id"]: b for b in plan["batches"]}
     if not directory.is_dir():
         raise ValueError("missing receipt directory")
     result = dict(version=plan["version"], plan_sha256=plan["plan_sha256"], files=plan["files"],
                   units=plan["units"], batches=len(expected), blocked=[], findings=[], questions={})
-    if previous:
-        old = read(previous)
-        verify_prior(old, plan["version"])
+    result["risk"] = plan["risk"]
+    result["reviewed_units_required"] = sum(len(b["units"]) for b in expected.values())
+    if "reuse" in plan:
+        result["reuse"] = plan["reuse"]
+    if old is not None:
         result["previous_version"] = old["version"]
         for f in old["findings"]:
             key = "prior." + f["id"]
             if key in result["questions"]:
                 raise ValueError("duplicate prior finding")
             result["questions"][key] = f
-        result["previous_sha256"] = digest(old)
+        result["previous_sha256"] = old["result_sha256"]
     receipts = {}
     for file in sorted(directory.glob("*.json")):
         if file.name == "integration.json":
             continue
         if file.stem not in expected:
             raise ValueError(f"unexpected receipt: {file.name}")
-        record = read(file)
-        check_batch(expected[file.stem], record, result, snapshot)
-        receipts[file.stem] = record
+        receipts[file.stem] = read(file)
+    for bid, record in (proposed or {}).items():
+        if bid in receipts or bid not in expected:
+            raise ValueError(f"duplicate or unexpected receipt: {bid}")
+        receipts[bid] = record
+    for bid in sorted(receipts):
+        check_batch(expected[bid], receipts[bid], result, snapshot)
     result["missing"] = sorted(expected.keys() - receipts.keys())
     result["next_batch"] = result["missing"][0] if result["missing"] else None
     result["integrated"] = False
     if not result["missing"]:
         result["ledger_sha256"] = digest([result["plan_sha256"], receipts, result.get("previous_sha256")])
         final = directory / "integration.json"
-        if final.exists():
-            item = read(final)
+        if integration is not None or final.exists():
+            if integration is not None and final.exists():
+                raise ValueError("integration already recorded")
+            item = read(final) if integration is None else dict(integration, ledger_sha256=result["ledger_sha256"])
             if item["ledger_sha256"] != result["ledger_sha256"]:
                 raise ValueError("stale integration; recheck receipts and snapshot")
             require_text(item, "basis", "evidence")
@@ -350,6 +380,7 @@ def reconcile(plan, directory, previous, snapshot):
                 raise ValueError("integration must resolve each followup and prior finding exactly once")
             result["findings"].extend(findings(item, "integration", snapshot, result["version"]))
             by_id = {f["id"]: f for f in result["findings"]}
+            check_examples(item, by_id, result)
             for key, resolution in resolutions.items():
                 require_text(resolution, "evidence")
                 status = resolution["status"]
@@ -369,8 +400,20 @@ def reconcile(plan, directory, previous, snapshot):
     result["blocking"] = sum(f["blocking"] for f in result["findings"])
     result["coverage_complete"] = result["integrated"] and not result["blocked"]
     result["finding_ids"] = [f["id"] for f in result["findings"]]
+    result["static_evidence"] = reusable_evidence(plan, receipts, result, snapshot, inherited)
+    snapshot.verify_index(plan["version"])
     result["result_sha256"] = digest(result)
     return result
+
+
+def prepare(args):
+    snapshot = Snapshot(args.root)
+    plan, contents = inventory(args, snapshot)
+    old = read(args.previous) if args.previous else None
+    if old is not None:
+        verify_prior(old, plan["version"])
+    inherited = apply(plan, contents, old, read(args.reuse), snapshot) if args.reuse else {}
+    return plan, contents, old, snapshot, inherited
 
 
 def main():
@@ -383,6 +426,7 @@ def main():
     target.add_argument("--index", action="store_true", help="review only the staged snapshot; list worktree differences")
     parser.add_argument("--path", action="append", default=[], help="focused review only; repeatable")
     view = parser.add_mutually_exclusive_group()
+    view.add_argument("--summary", action="store_true", help="compact scope, risk and remaining batch IDs")
     view.add_argument("--batch", help="read all patches for one batch")
     parser.add_argument("--lines", action="store_true", help="print batch with base and candidate line numbers")
     view.add_argument("--receipts", type=Path, help="check a directory of batch and integration JSON")
@@ -390,15 +434,23 @@ def main():
     stage = parser.add_mutually_exclusive_group()
     stage.add_argument("--initial", action="store_true", help="first review only")
     stage.add_argument("--previous", type=Path, help="original complete reconciliation JSON for re-review")
+    parser.add_argument("--reuse", type=Path, help="explicit impact JSON bound to --previous and the full plan")
     args = parser.parse_args()
-    if bool(args.receipts) != bool(args.previous or args.initial):
+    if args.reuse and not args.previous:
+        parser.error("--reuse requires --previous FILE")
+    if not args.reuse and bool(args.receipts) != bool(args.previous or args.initial):
         parser.error("--receipts requires an explicit --initial or --previous FILE, and vice versa")
     if args.lines and not args.batch:
         parser.error("--lines requires --batch")
     try:
-        plan, contents = inventory(args)
+        plan, contents, old, snapshot, inherited = prepare(args)
         output, code = plan, 0
-        if args.batch is not None:
+        if args.summary:
+            output = {k: v for k, v in plan.items() if k not in ("batches", "reuse")}
+            output["batches"] = [b["id"] for b in plan["batches"]]
+            output["reused_units"] = len(plan.get("reuse", {}).get("units", []))
+            output["reuse_fallback"] = plan.get("reuse", {}).get("fallback")
+        elif args.batch is not None:
             batch = next((b for b in plan["batches"] if b["id"] == args.batch), None)
             if not batch:
                 raise ValueError("unknown batch: " + args.batch)
@@ -409,7 +461,7 @@ def main():
             for unit in batch["units"]:
                 unit["patch"] = contents[unit["id"]].decode("utf-8", errors="backslashreplace")
         elif args.receipts:
-            output = reconcile(plan, args.receipts, args.previous, Snapshot(args.root))
+            output = reconcile(plan, args.receipts, old, snapshot, inherited)
             code = int(not output["coverage_complete"] or output["blocking"] > 0)
         print(json.dumps(output, ensure_ascii=False))
         return code

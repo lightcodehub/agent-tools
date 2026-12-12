@@ -26,7 +26,7 @@ case "$uv_pythons" in
         done ;;
 esac
 case "${1:-}" in
-    --no-install|--help|-h) ;;
+    --no-install|--status|--prune|--help|-h) ;;
     *) if command -v uv >/dev/null 2>&1; then
            unset VIRTUAL_ENV CONDA_PREFIX UV_PROJECT UV_PROJECT_ENVIRONMENT UV_ENV_FILE
            exec uv run --no-project --no-config --no-env-file --no-sync --python 3.11 python -I -B "$entry" "$@"

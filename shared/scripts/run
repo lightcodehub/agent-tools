@@ -1,0 +1,36 @@
+#!/bin/sh
+# The plugin may be in a read-only, versioned host cache.
+set -eu
+entry=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P)/run.py
+if [ -n "${AGENT_TOOLS_PYTHON:-}" ]; then
+    case "$AGENT_TOOLS_PYTHON" in
+        /*) exec "$AGENT_TOOLS_PYTHON" -I -B "$entry" "$@" ;;
+        *) echo 'agent-tools: AGENT_TOOLS_PYTHON must be absolute.' >&2; exit 2 ;;
+    esac
+fi
+for py in python3 python3.11 python3.12 python3.13 python3.14 python; do
+    if command -v "$py" >/dev/null 2>&1 &&
+       "$py" -I -B -c 'import sys; sys.exit(sys.version_info < (3,9))' 2>/dev/null; then
+        exec "$py" -I -B "$entry" "$@"
+    fi
+done
+# If uv bootstrapped CPython earlier, it may still be absent from PATH.
+# Check the managed 3.11 location without invoking uv: even "uv python find"
+# creates cache files and cannot be used in read-only mode.
+uv_pythons=${UV_PYTHON_INSTALL_DIR:-${XDG_DATA_HOME:-${HOME:-}/.local/share}/uv/python}
+case "$uv_pythons" in
+    /*) for py in "$uv_pythons"/cpython-3.11.*/bin/python3.11; do
+            if [ -x "$py" ]; then
+                exec "$py" -I -B "$entry" "$@"
+            fi
+        done ;;
+esac
+case "${1:-}" in
+    --no-install|--status|--prune|--help|-h) ;;
+    *) if command -v uv >/dev/null 2>&1; then
+           unset VIRTUAL_ENV CONDA_PREFIX UV_PROJECT UV_PROJECT_ENVIRONMENT UV_ENV_FILE
+           exec uv run --no-project --no-config --no-env-file --no-sync --python 3.11 python -I -B "$entry" "$@"
+       fi ;;
+esac
+echo 'agent-tools: need Python 3.9+ or uv; set AGENT_TOOLS_PYTHON to an existing tool interpreter.' >&2
+exit 2

@@ -37,10 +37,6 @@ def check_distribution():
                 raise ValueError(f"host version mismatch: {name}")
     if any(len(market) != len(names) for market in marketplaces):
         raise ValueError("unmatched marketplace entry")
-    for filename in ("document-style", "module-design", "coding-conventions", "scoped-reading", "test-management"):
-        copies = list(ROOT.glob(f"plugins/*/skills/*/references/{filename}.md"))
-        if len(copies) != 3 or len({f.read_bytes() for f in copies}) != 1:
-            raise ValueError(f"shared rules differ: {filename}")
     return versions
 
 
@@ -61,9 +57,11 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     commands = {
+        "shared": ["scripts/sync-shared.py", "--check"],
         "registration": ["-m", "unittest", "discover", "-s",
                          "plugins/engineer/skills/discover-skills/scripts/tests", "-q"],
-        **{name: [str(QUALITY / f"{name}.py")] for name in ("runtime", "markdown_cases", "contracts", "changes", "reports")},
+        **{name: [str(QUALITY / f"{name}.py")] for name in ("runtime", "markdown_cases", "contracts", "changes", "reports",
+                          "risk_cases", "coordinator", "delivery", "benchmark_cases", "distribution")},
     }
     summary = {"versions": check_distribution(), "python": sys.version, "exit_codes": {}}
     for name, command in commands.items():
@@ -75,6 +73,9 @@ def main():
         print(name, "OK" if not code else f"FAILED: {log}", flush=True)
     (output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     if any(summary["exit_codes"].values()):
+        for name, code in summary["exit_codes"].items():
+            if code:
+                print((output / f"{name}.log").read_text(encoding="utf-8", errors="replace")[-4000:], file=sys.stderr)
         return 1
     if args.codex:
         from quality.cli_case import run

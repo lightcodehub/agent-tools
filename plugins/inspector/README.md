@@ -8,7 +8,11 @@
 
 功能开发后可直接验收工作树。只交暂存内容时单独核对索引和实际受测版本。也支持提交和 PR 的分批审查与跨模块复核。只评审时保留原报告，正式交验时核对同版覆盖和报告证据。
 
+常规变更用[评审协调器](skills/validator/references/coordinator.md)按页获取证据，检查点绑定实际快照。只读或无法安全创建临时目录时使用原只读清单。
+
 [validator 用法](skills/validator/README.md)
+
+先根据原始要求独立推导反例，按[专项检查](skills/validator/references/review/index.md)审查实际风险。大型修复支持[增量复验](skills/validator/references/change-review.md#增量复验)，测试结论必须来自本轮。
 
 ## Python 工具环境
 
@@ -17,3 +21,5 @@
 默认目录为 `~/.local/share/agent-tools/runtime/python/`。`AGENT_TOOLS_RUNTIME_DIR` 可指定其他绝对路径，`AGENT_TOOLS_WHEELHOUSE` 可指向备齐锁定依赖的本地 wheel 目录（绝对路径）。指定 `AGENT_TOOLS_PYTHON` 时直接使用该解释器，不向其中安装依赖。
 
 将 `skill_dir` 设为所用 skill 的绝对路径。用 `sh "$skill_dir/scripts/run" --ensure` 预先准备并查看环境，`--no-install --ensure` 仅检查。只读、禁止安装或禁止联网时，在脚本名或 `--ensure` 前加 `--no-install`，即使已备好 wheel 也不安装。Windows 无 `sh` 时将 `sh "$skill_dir/scripts/run"` 换为 `py -3 -I -B "<skill目录>/scripts/run.py"`。
+
+查看环境和占用用 `--status`，重建用 `--rebuild`。清理先用 `--prune` 预览，核实没有直接运行环境解释器的进程后才可用 `--prune --apply`。保留各锁的当前环境和上一可用环境，跳过使用中及来源不明的目录。
