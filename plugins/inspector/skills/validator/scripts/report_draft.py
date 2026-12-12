@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a reviewable Markdown draft to stdout from normal validator runs. No report writes."""
+"""Render a validator draft to stdout or create a new ignored artifact and print its gaps."""
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime
@@ -9,7 +9,9 @@ import re
 import subprocess
 
 from coverage_map import inventory, match_cases
-from snapshot import local, project, snapshot, verify_receipt
+from delivery import digest
+from table_headers import displayed, parse_markdown
+from snapshot import local, project, require_ignored, snapshot, verify_receipt
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 TODO = "待核"
@@ -87,7 +89,34 @@ def progress(runs):
     return "待核，执行不完整或结果未知"
 
 
-def suite(tag, runs, links, definitions, common):
+def scenario_text(raw):
+    """Render as inline prose, not a heading: comparison operators and multiplication must survive."""
+    tokens = parse_markdown(raw)
+    if not tokens:
+        return TODO
+    cells = [t for t in tokens if t.type == "inline"]
+    if len(cells) != 1 or any(n.type in ("html_inline", "image") for n in cells[0].children):
+        return TODO
+    return displayed(cells[0]) or TODO
+
+
+def test_file(root, run, tag, name):
+    """Resolve only conventional unittest discovery IDs with an explicit start directory."""
+    argv = run["argv"]
+    folder = Path("tests") / run["module"] / ("unit" if tag == "UT" else "integration")
+    if (run["framework"] != "unittest" or "discover" not in argv or argv.count("-s") != 1
+            or {"-t", "--top-level-directory", "--start-directory"}.intersection(argv)):
+        return TODO
+    start = argv.index("-s") + 1
+    parts = name.split(" ", 1)[0].split(".")[:-2]
+    if (start >= len(argv) or root/argv[start] != root/folder or not parts
+            or not all(part.isidentifier() for part in parts)):
+        return TODO
+    path = folder.joinpath(*parts).with_suffix(".py")
+    return literal(path.as_posix()) if local(root, path).is_file() else TODO
+
+
+def suite(root, tag, runs, links, definitions, common):
     letter, label, asset = ("A", "单元", "unit") if tag == "UT" else ("B", "集成", "integration")
     sections = re.split(r"(?=^### [AB]\.\d )", template(asset), flags=re.M)
     titles = [part.splitlines()[0] for part in sections]
@@ -123,21 +152,25 @@ def suite(tag, runs, links, definitions, common):
                 ids = links.get((tag, module, name), [])
                 identity = "、".join(map(literal, ids)) or "待核用例编号"
                 sources = [definitions[k]["row"] for k in ids]
-                scenario = "、".join(literal(row.get("测试场景", row.get("场景与输入", TODO))) for row in sources)
+                scenario = "、".join(literal(scenario_text(row.get("测试场景", row.get("场景与输入", TODO))))
+                                    for row in sources)
                 types = {row.get("类型", TODO) for row in sources}
                 kind = next(iter(types)) if len(types) == 1 and types <= {"正常", "异常", "边界"} else TODO
                 note = literal(run["run_id"]) if len(group) > 1 else "—"
+                source = test_file(root, run, tag, name)
                 if outcome == "FAIL":
                     detail = sections[5][sections[5].index("- 测试文件"):]
-                    errors.append("#### " + identity + "\n\n" + fill(detail, {"测试名称": literal(name)}))
+                    errors.append("#### " + identity + "\n\n" + fill(detail, {"测试名称": literal(name), "测试文件": source}))
                     note = f"见 §{letter}.4"
-                rows.append([identity, scenario or TODO, kind, TODO, literal(name), outcome, "—", note])
+                elif outcome != "PASS":
+                    note = TODO
+                rows.append([identity, scenario or TODO, kind, source, literal(name), outcome, "—", note])
         state = status(group)
         aggregate.append([f"[{module}](../design-doc/{module}/index.md)", "未知",
                           *(f"已知 {subtotal[s]}" for s in RESULTS.values()), state])
         block = sections[4].split(f"#### {letter}.3.2")[0].split("\n", 1)[1].strip()
         block = block.replace(f"{letter}.3.1 {{模块A}}", f"{letter}.3.{i} {module}").replace("{module-a}", module)
-        block = fill(block, {"模块状态": state})
+        block = fill(block, {"模块状态": state, "测试文件": "、".join(sorted({row[3] for row in rows})) or TODO})
         details.append(table(block, "用例编号", rows))
     absent = "\n\n模块未知，未提供本类执行回执，待核设计和测试发现结果。"
     sections[3] = table(sections[3], "模块", aggregate) if groups else titles[3] + absent
@@ -148,7 +181,53 @@ def suite(tag, runs, links, definitions, common):
     return "\n\n".join(part.strip() for part in sections)
 
 
-def draft(root, ut, it=(), mapping=None):
+def read_mapping(root, mapping, candidate):
+    data = json.loads(local(root, mapping).read_text(encoding="utf-8")) if mapping else {}
+    if not isinstance(data, dict):
+        raise ValueError("expected a cases mapping")
+    if "index_sha256" in data or "coverage" in data:
+        # Only borrow associations. Every observed name and result comes from the validator.
+        require_ignored(root, mapping)
+        expected = data.pop("index_sha256", None)
+        if (expected != digest(data) or data.get("schema") != 1
+                or data.get("candidate") != candidate):
+            raise ValueError("stale or changed handoff")
+        data = {"cases": data["coverage"]["matched"]}
+    if not isinstance(data.get("cases", {}), dict):
+        raise ValueError("expected a cases mapping")
+    return data
+
+
+def write_draft(root, output, body, definitions, links, instances):
+    path = local(root, output)
+    relative = path.relative_to(root)
+    if (len(relative.parts) != 6 or relative.parts[:3] != ("build", "tests", "runs")
+            or path.parent.name != "artifacts" or path.suffix != ".md"):
+        raise ValueError("expected build/tests/runs/<run-id>/artifacts/<draft>.md")
+    require_ignored(root, path.parent)
+    require_ignored(root, path)
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(body + "\n")
+    pending = defaultdict(list)
+    section = "草稿"
+    for line, value in enumerate(body.splitlines(), 1):
+        if value.startswith(("## ", "### ")):
+            section = value.split()[1].rstrip(".")
+        if any(marker in value for marker in (TODO, "未知", "INCOMPLETE")):
+            spans = pending[section]
+            if spans and spans[-1][1] == line-1:
+                spans[-1][1] = line
+            else:
+                spans.append([line, line])
+    ranges = {key: ",".join(str(a) if a == b else f"{a}-{b}" for a, b in spans)
+              for key, spans in pending.items()}
+    missing = sorted(definitions.keys() - {key for ids in links.values() for key in ids})
+    return json.dumps(dict(draft=relative.as_posix(), pending_lines=ranges,
+                           unmapped_instances=len(instances - links.keys()),
+                           missing_cases=len(missing), first_missing=missing[:10]), ensure_ascii=False)
+
+
+def draft(root, ut, it=(), mapping=None, no_it=False, output=None):
     root = project(root)
     candidate = snapshot(root)
     groups, seen, instances = {}, set(), set()
@@ -169,10 +248,14 @@ def draft(root, ut, it=(), mapping=None):
                 instances.add(key)
             groups[tag].append(run)
     runs = groups["UT"] + groups["IT"]
-    data = json.loads(local(root, mapping).read_text(encoding="utf-8")) if mapping else {}
-    if not isinstance(data, dict) or not isinstance(data.get("cases", {}), dict):
-        raise ValueError("expected a cases mapping")
+    data = read_mapping(root, mapping, candidate)
     definitions = inventory(root)[0]
+    if no_it:
+        if (it or any(k.rsplit("-", 2)[1] == "IT" for k in definitions)
+                or any(path.is_symlink() or path.is_file() or any(path.iterdir())
+                       for path in (root/"tests").glob("*/integration"))):
+            raise ValueError("--no-it conflicts with integration evidence")
+        del groups["IT"]
     links = defaultdict(list)
     for key, names in match_cases(root, runs, data, definitions=definitions).items():
         for name in names:
@@ -181,24 +264,32 @@ def draft(root, ut, it=(), mapping=None):
                 raise ValueError(f"wrong suite for {key}")
             links[target].append(key)
     common = dict(项目名称=literal(root.name)+"（待核）", 源码版本="工作树 "+literal(candidate))
-    fields = dict(common, 执行时间与环境=execution(runs)+"，见 A.0、B.0", 项目根目录=literal(root),
-                  测试命令与耗时="见 A.0、B.0", 单元状态=status(groups["UT"]),
-                  集成状态=status(groups["IT"]), 技术验收="待核，须独立判定", 技术验收结论="待核，须独立判定")
+    target = "见 A.0" if no_it else "见 A.0、B.0"
+    fields = dict(common, 执行时间与环境=execution(runs)+"，"+target, 项目根目录=literal(root),
+                  测试命令与耗时=target, 单元状态=status(groups["UT"]),
+                  集成状态="不适用" if no_it else status(groups["IT"]),
+                  技术验收="待核，须独立判定", 技术验收结论="待核，须独立判定")
     fields["本轮 run-id"] = "、".join(literal(r["run_id"]) for r in runs)
     for field, folder in (("产物位置", "artifacts"), ("数据位置", "data")):
         fields[field] = "、".join(literal(f"build/tests/runs/{r['run_id']}/{folder}/") for r in runs)
     head, tail = fill(template(""), fields).split("\n## C.", 1)
     head = head.replace("# 测试报告", "# 测试报告\n\n> 草稿，待核盘点、映射、执行边界、审查与技术结论。", 1)
-    parts = [suite(tag, items, links, definitions, common) for tag, items in groups.items()]
-    return "\n\n".join([head.strip(), *parts, "## C." + tail])
+    parts = [suite(root, tag, items, links, definitions, common) for tag, items in groups.items()]
+    body = "\n\n".join([head.strip(), *parts, "## C." + tail])
+    if output is not None:
+        return write_draft(root, output, body, definitions, links, instances)
+    return body
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--ut", action="append", required=True)
-    parser.add_argument("--it", action="append", default=[])
-    parser.add_argument("--map", dest="mapping", type=Path)
+    integration = parser.add_mutually_exclusive_group()
+    integration.add_argument("--it", action="append", default=[])
+    integration.add_argument("--no-it", action="store_true", help="confirmed no designed or actual integration cases")
+    parser.add_argument("--map", dest="mapping", type=Path, help="reviewed cases mapping or same-candidate handoff")
+    parser.add_argument("--output", type=Path, help="new .md file in an existing ignored run artifacts directory")
     try:
         print(draft(**vars(parser.parse_args())))
     except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:

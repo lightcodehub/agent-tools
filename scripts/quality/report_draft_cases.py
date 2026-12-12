@@ -40,6 +40,17 @@ class Entry(unittest.TestCase):
         self.assertEqual(before, self.project.fixture.report.read_bytes())
         return result.stdout
 
+    def test_scenario_preserves_operators(self):
+        path = self.project.fixture.module
+        original = path.read_text()
+        expression = "1 < 2 且 3 > 2，5 * 3 = 15"
+        self.assertIn("[示例](#create)", original)
+        path.write_text(original.replace("[示例](#create)", f"[{expression}](#create)"))
+        rec = self.run_tests()
+        mapping = self.project.write("build/map.json", json.dumps(
+            {"cases": {"订单-UT-001": ["test_order.Order.test_total"]}}))
+        self.assertIn(expression, self.render("--ut", rec, "--map", str(mapping)))
+
     def test_round_trip(self):
         ut, it = self.run_tests(), self.run_tests(True)
         mapping = {"cases": {"订单-UT-001": ["test_order.Order.test_total"],
@@ -65,6 +76,70 @@ class Entry(unittest.TestCase):
         self.render("--ut", self.run_tests(role="developer"), code=2)
         self.project.write("src/订单/order.py", "total = 2\n")
         self.render("--ut", ut, code=2)
+
+    def test_compact_draft_with_same_candidate_handoff(self):
+        self.project.fixture.write()
+        self.project.write("README.md", "示例")
+        (self.root/"tests/订单/integration/test_entry.py").unlink()
+        mapping = self.project.write("build/map.json", json.dumps(
+            {"cases": {"订单-UT-001": ["test_order.Order.test_total"]}}))
+        developer = self.run_tests(role="developer")
+        record = self.project.cli("--request", "README.md", "--receipt", developer, "--map", mapping,
+                                  command="handoff.py")["handoff"]
+        ut = self.run_tests()
+        output = Path(ut).with_name("draft.md")
+        args = ("--ut", ut, "--map", record, "--no-it", "--output", output)
+        summary = json.loads(self.render(*args))
+        self.assertEqual(summary["draft"], output.as_posix())
+        self.assertEqual((summary["unmapped_instances"], summary["missing_cases"]), (0, 0))
+        body = (self.root/output).read_text()
+        self.assertNotIn("## B.", body)
+        self.assertNotIn("B.0", body)
+        self.assertNotIn(Path(developer).parent.parent.name, body)
+        self.assertIn("| 集成状态 | 不适用 |", body)
+        self.assertIn("| 单元状态 | INCOMPLETE |", body)
+        self.assertIn("| 技术验收 | 待核", body)
+        self.assertIn("| `订单-UT-001` | `示例` | 边界 |", body)
+        self.assertIn("| `tests/订单/unit/test_order.py` | `test_order.Order.test_total` | PASS |", body)
+        self.assertIn("草稿", body.splitlines()[int(summary["pending_lines"]["草稿"])-1])
+        self.render(*args, code=2)
+        self.assertEqual(body, (self.root/output).read_text())
+        handoff = self.root/record
+        original = handoff.read_bytes()
+        handoff.write_text(json.dumps(dict(json.loads(original), coverage={})))
+        self.render("--ut", ut, "--map", record, code=2)
+        handoff.write_bytes(original)
+        self.project.write("README.md", "另一版本")
+        self.render("--ut", self.run_tests(), "--map", record, code=2)
+
+    def test_no_it_conflicts_and_output_boundary(self):
+        ut = self.run_tests()
+        self.render("--ut", ut, "--no-it", "--it", ut, code=2)
+        self.render("--ut", ut, "--no-it", code=2)
+        self.project.fixture.write()
+        ut = self.run_tests()
+        self.render("--ut", ut, "--no-it", code=2)
+        folder = (self.root/ut).parent
+        alias = folder.parent.parent/"alias"
+        alias.symlink_to(folder.parent)
+        (folder/"linked.md").symlink_to(self.root/"elsewhere.md")
+        for invalid in ("tests/new.md", "build/draft.md", folder/"linked.md", alias/"artifacts/draft.md",
+                        folder/"../draft.md", folder/"untrusted.py", self.root.parent/"draft.md"):
+            self.render("--ut", ut, "--output", invalid, code=2)
+            self.assertFalse((self.root/invalid).exists())
+        result = json.loads(self.render("--ut", ut, "--output", folder/"draft.md"))
+        self.assertEqual(result["unmapped_instances"], 1)
+        self.assertIn("订单-UT-001", result["first_missing"])
+        self.assertIn("B.3", result["pending_lines"])
+
+    def test_design_only_it_and_unignored_output(self):
+        (self.root/"tests/订单/integration/test_entry.py").unlink()
+        self.project.write(".gitignore", "/build/tests/runs/*/artifacts/*\n!draft.md\n/build/tests/runs/*/data/\n")
+        ut = self.run_tests()
+        self.render("--ut", ut, "--no-it", code=2)
+        path = Path(ut).with_name("draft.md")
+        self.render("--ut", ut, "--output", path, code=2)
+        self.assertFalse((self.root/path).exists())
 
 
 if __name__ == "__main__":

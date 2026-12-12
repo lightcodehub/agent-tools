@@ -170,3 +170,20 @@
 [原生对照](stack_cases.py)支持 `go`、`typescript`、`flutter`，可重复 `--stack`。分别检查等待取消、路由隔离和组件状态切换。三个版本依次为原测试配错误实现、增强测试配正确实现、增强测试配错误实现。最后一组必须在预定断言失败。命令在受控临时项目执行，先准备 Go、TypeScript 和 Node、可离线使用的 Flutter SDK 与包缓存。缺工具标记 skipped，单独核实结果文件。指定 `--prepare` 只生成盲评项目。
 
 [混合项目评审](stack_review.py)默认仅生成工作树与审查计划。明确同意模型消耗后，可在该命令后加 `--codex --timeout 3600`，只启动一次新的 `gpt-6.2-sol`、`high` 会话，要求只做静态评审，不运行项目命令。任务只含业务契约、三个模块的待评工作树、测试和本地 inspector。以 `observed.json` 核对范围和重算回执，再按输出目录中的 `rubric.json` 逐条核实反例、源码及测试依据，单独记录误阻断。执行返回 0 不代表全部命中。此样本独立于投递库的设计、开发、自测和技术验收链路，不混合计算首验率。
+
+## 独立验收同输入复测
+
+仅调整验收器时，可用 [validator_replay.py](validator_replay.py) 在已审核的投递库开发快照上单独复测。仅选择可信的本机合成项目。将 `source` 设为已完成的原三阶段目录。若原始快照、评分或运行证据不全，先回到原始试验查明原因。
+
+```sh
+"$AGENT_TOOLS_PYTHON" -B scripts/quality/validator_replay.py --from-run "$source"
+```
+
+默认只验证输入并打印开发项目指纹。只有明确同意模型消耗时才加 `--codex`，最多启动一次独立验收。它复用设计交付基准的需求、模型、推理强度和角色指令，使用临时 Git 项目和本版插件，不把先前报告、答复及评分发给模型。生成的 `validator-replay-*` 目录保留同一输入、事件、用量、回执、交付和评分表。成功运行只表示会话完成且未越界、结构检查通过。仍须按上文的证据规则核实原始断言、负向对照、候选和状态回写，再填 `validator/grades.json`。
+
+```sh
+"$AGENT_TOOLS_PYTHON" -B scripts/quality/validator_replay.py --from-run "$source" --codex --timeout 3600
+"$AGENT_TOOLS_PYTHON" -B scripts/quality/validator_replay.py --from-run "$source" --score "$replay"
+```
+
+最后一条离线复核两次的项目指纹、独立报告和 CLI 用量，输出验收阶段的配对变化。通过才退出 0，未通过或待核返回 1，输入或运行错误返回 2。单次复测无法代表整条链路的新首验率，比较时保留中断及受限情况。

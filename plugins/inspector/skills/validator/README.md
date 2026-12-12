@@ -22,3 +22,5 @@
 每次交付按[标准模板检查](references/document-gate.md)核对最终文件。报告及状态回写后须联检，模板、代码和执行证据分别判断。
 
 [项目环境和风险盘点](references/preflight.md)仅用于定位。可按[测试执行器](references/test-run.md)记录实际结果，按[交接规则](references/handoff.md)核对候选。独立验收支持[报告草稿](references/report-draft.md)。
+
+整体工作树验收用[合并取证](references/contract-review.md#取证步骤)一次查看交接、短编号清单和文档渲染。大项目先看摘要再按文件补读。独立执行后用[草稿工具](references/report-draft.md)复用已核实的用例映射，最终以本轮实跑证据和独立判定为准。

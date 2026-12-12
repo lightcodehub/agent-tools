@@ -19,24 +19,19 @@ allowed-tools: Read Write Edit Glob Grep LS Bash
 
 ## 核验流程
 
-1. 先读用户原话和适用仓库指令、项目约定（如 README），独立列出每项承诺的失败输入、成功对照和禁止的副作用，再看详设、实现与测试。缺原文说明边界，不把推测当要求。跨阶段交接、多项易漏或退修用[交付追踪](references/delivery.md)。已有原始要求及本轮复核依据时，在上下文逐项核对即可。
-2. 可写临时证据的 Git 复核，读完原始依据后直接执行下方 `prepare`。本入口已包含常规首验与复验的操作说明，不预读其他参考。它已盘点改动、校验忽略和版本、返回补丁及待核旧项，默认不再手算哈希、列目录、二次盘点或通读底层协议。确认局部或整体范围及实际候选。按输出读完所有待审单元，沿真实装配追到未改动消费方，对照替身、指定错误、状态交接和禁止的写入。主动构造能推翻绿测的反例。按风险提示和实际影响补查，证据不足时只读相关 `references/review/<topic>.md`。没有命中也要核实重大风险。
-3. 业务复核只取适用证据，优先一次安排相互独立的检查，只取差异、失败和摘要。只审查时不执行项目。允许验证时以隔离副本或临时探针核实疑点，探针优先用标准输入，须落盘时放本轮 `data/{module}/{case-id}/` 并及时清理，`artifacts` 只留命令和结果，禁止在其中写探针源码。设计缺项也要查代码。涉及设计按[设计核验](references/contract-review.md)，文档按[文档核验](references/document-style.md#文档生成修改与核查)。
-4. 正式验收必须执行[完整验收](references/acceptance.md)和[检查项](references/checklist.md)，独立跑完整单元回归、适用集成及必要负向对照。任何规模都不减免。确认阻断或交付事实矛盾为 FAIL，缺必要证据为 INCOMPLETE，全部满足才 PASS。仅核验时止于结论。获准继续时设计缺项交 architect 并重审，代码或测试缺陷交 developer 修复后另起独立复验。
-
-**报告成稿。** 从主模板与适用分节逐项填充。每次生成或更新报告、设计状态后按[模板交付检查](references/document-gate.md)运行 `review.py report --root 项目根`。修复有权改动的格式偏差后复查，不能丢失失败证据。格式未通过不宣称成稿合规，格式通过也不改变技术结论。仅复核或只读时不生成报告。
+1. 先读原始要求、仓库指令和 README，独立列出每项承诺的失败输入、成功对照及禁止的副作用，再读详设、代码与测试。缺原文说明限制。多项交接与退回按[追踪规则](references/delivery.md)复核，已有同版依据可在上下文逐项核对。
+2. 可写临时证据的 Git 任务先运行下方 `prepare`。它已检查范围、版本、忽略和旧项。读完全部补丁，追到真实装配与未改动消费方，核实替身、错误、状态交接和禁止的写入。按实际影响与风险提示补查，必要时只读对应 `references/review/<topic>.md`。只审查时不运行项目。允许验证时用隔离副本或受控探针，脚本走标准输入或本轮 `data/{module}/{case-id}/` 并及时清理，`artifacts` 只存命令与结果。
+3. 正式验收读[验收流程](references/acceptance.md)及[检查项](references/checklist.md)。完整回归、适用集成、重要防护负向验证、语义审查及回写核查均不省略。分项参考只补尚缺的规则。顺序读取下述命令的必要输出，不整套加载参考、脚本源码、原始日志或重复展开同一份补丁。材料被截断必须补读。普通复核只用对应检查项。
 
 ## 正式验收工具
 
-先独立推导反例。用本插件 `run` 核实[开发交接](references/handoff.md)，再用[合并清单](references/contract-review.md#取证步骤)审查本版设计、契约、用例和调用，无须另装 designer。跨阶段仅复用已核实的静态事实。下列命令按阶段运行，替换真实模块与命令。开发者的回执不能代替[本轮实跑](references/test-run.md)。
+`run` 指当前 validator 的绝对 `scripts/run`。下例在项目根运行，用真实路径替换变量。直接读工具的紧凑输出即可，已有相同证据直接引用。验收器自带设计解析，不用列举脚本目录、加载 architect 入口或重复盘点。整体工作树首验按以下顺序使用，每次新会话独立取证。
 
-```sh
-sh "$run" --no-install contract_review.py --root design-doc --all --view bundle
-sh "$run" --no-install test_run.py --root . --role validator --module 模块 -- 项目测试命令及参数
-sh "$run" --no-install report_draft.py --root . --ut 本轮回执路径
-```
-
-优先使用随包执行器和[报告草稿](references/report-draft.md)，不重复手写同类采证或汇总脚本。只读或不支持的任务按原规则等价核对。完整验收必须实跑，最终结论与未决项由本会话独立核实。
+1. 变更 `prepare` 后执行 `sh "$run" --no-install acceptance.py --root . --handoff auto --readable`，有关联用法文档时加 `--also 相对路径`。返回已验证的交接、需求行、契约清单与完整渲染。按行直接核实，`⟨=值⟩` 表示行内代码。无需另写解析脚本或再跑设计盘点。多份交接须明确指定本轮路径。没有交接记录时独立核对缺口，不能照搬开发结论。大文档可用 `--outline` 后逐文件 `--render-only 路径`。见[证据格式](references/contract-review.md#取证步骤)。
+2. 逐项查实现和持久断言。用 `sh "$run" --no-install test_run.py --root . --role validator --module 模块 -- 项目测试命令及参数` 独立验证。按回执 `cases` 核对实际发现、失败及执行边界。unittest 的原始事件末条是汇总，不含实例名称。正式结果与历史、负向分开，不能用自测代替验收。
+3. 回写前完成下方变更 `finalize` 和设计清单对账。对账用同一验收命令加 `--decisions 决策文件`，保留相同交接与使用方参数，去掉 `--also` 和 `--readable`。决策 JSON 为 `{"inventory_sha256":"本轮清单指纹","decisions":[[[1,2],"符合","共同依据","证据位置"]]}`。短编号取各组 `rows` 首列，只有同一证据覆盖的项目可合写。逐项核实偏差和不确定性，不自动勾选。
+4. 用[报告草稿](references/report-draft.md)预填。本轮确认无设计及实际 IT 时运行 `sh "$run" --no-install report_draft.py --root . --ut "$ut_receipt" --map "$handoff" --no-it --output "$artifacts/report-draft.md"`。有集成时用 `--it 回执` 替代 `--no-it`。无映射则省略 `--map` 并手工核实。只看提示的待填行和必要上下文，复用实际明细，核准全部实例和语义后按模板成稿。
+5. 每次正式报告及状态回写后执行 `sh "$run" --no-install review.py report --root . --proof --readable`，用 `--also 模块设计路径` 读回改动设计。检查已含格式、链接、引用、统计和最终渲染。修正权限内偏差后重查，不能丢失失败证据。确认阻断优先 FAIL，必要证据不足 INCOMPLETE，全部满足才 PASS。仅验证止于结论，不代改业务。
 
 ## 变更协调器
 
@@ -46,10 +41,10 @@ sh "$run" --no-install report_draft.py --root . --ut 本轮回执路径
 sh "$run" --no-install review.py prepare --initial --expect "最小反例与预期"
 ```
 
-默认 HEAD 到工作树。暂存版加 `--index`，按[同版验证](references/change-review.md#同版验证)隔离运行。指定版本用 `--base 基线 --head 候选`。复验用 `--previous 上轮结果.json` 替换 `--initial`。若用户指定回执目录和最终 JSON，首步分别传 `--receipts`、`--result`。运行前不必读脚本实现或手填指纹。输出含状态文件、带路径补丁、专项提示、旧发现及下一步。收尾时同时核对当前快照、回执、旧问题和最终指纹，不重复生成这些记录。
+默认 HEAD 到工作树。小型完整验收可加 `--wide` 减少分页。暂存版加 `--index`，按[同版验证](references/change-review.md#同版验证)隔离运行。指定版本用 `--base 基线 --head 候选`。复验用 `--previous 上轮结果.json` 替换 `--initial`。若用户指定回执目录和最终 JSON，首步分别传 `--receipts`、`--result`。运行前不必读脚本实现或手填指纹。输出含状态文件、带路径补丁、专项提示、旧发现及下一步。收尾时同时核对当前快照、回执、旧问题和最终指纹，不重复生成这些记录。
 
 - 一页读完且证据齐后运行 `sh "$run" --no-install review.py finalize 状态文件`，标准输入传一份 JSON。以下为字段示例，按实际单元和证据填写。跨批问题须追完再整合。每个旧问题逐项处置。可写复核也须交付完整对账。
-- 仅遇分页、断点、暂存差异、增量复验或回执问题时，读[协调器用法](references/coordinator.md)。输出 `from_unit` 时必须继续读。工具受阻仍按同等范围人工核对，不将遗漏当作无问题。
+- 仅遇分页、断点、暂存差异、增量复验或回执问题时，读[协调器用法](references/coordinator.md)。返回 `from_unit` 时直接按 `continue_with` 运行 `next 状态文件 --from-unit 游标`，不要无游标重读第一页。工具受阻仍按同等范围人工核对，不将遗漏当作无问题。
 
 ```json
 {

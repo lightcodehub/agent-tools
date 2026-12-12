@@ -115,7 +115,7 @@ def decisions(body, plan):
     return proposed
 
 
-def page(plan, contents, ledger, start):
+def page(plan, contents, ledger, start, wide=False):
     """Return whole units. A larger batch can be read across multiple pages."""
     pending = set(ledger["missing"])
     result, used = {}, 0
@@ -126,7 +126,7 @@ def page(plan, contents, ledger, start):
             if start and unit["id"] != start:
                 continue
             start = None
-            if used and (used + unit["bytes"] > 18000 or len(result) >= 3 and batch["id"] not in result):
+            if used and (used + unit["bytes"] > (32000 if wide else 18000) or len(result) >= 3 and batch["id"] not in result):
                 return result, unit["id"]
             result.setdefault(batch["id"], []).append(dict(
                 id=unit["id"], path=unit["path"], status=unit["status"], offset=unit["offset"],
@@ -215,9 +215,10 @@ def coordinate(args, root):
         if "not_in_index" in version:
             message["not_in_index"] = version["not_in_index"]
     if ledger["missing"]:
-        message["page"], more = page(plan, contents, ledger, getattr(args, "start", None))
+        message["page"], more = page(plan, contents, ledger, getattr(args, "start", None),
+                                     getattr(args, "wide", False))
         if more:
-            message.update(next="next", from_unit=more)
+            message.update(next="next", from_unit=more, continue_with=["next", message["state"], "--from-unit", more])
         else:
             message.update(next="finalize with remaining batches")
     return message, 0
@@ -228,6 +229,7 @@ def main():
     actions = parser.add_subparsers(dest="action", required=True)
     init = actions.add_parser("prepare")
     init.add_argument("--expect", required=True)
+    init.add_argument("--wide", action="store_true", help="return up to 32000 patch bytes per page")
     init.add_argument("--base")
     candidates = init.add_mutually_exclusive_group()
     candidates.add_argument("--head")
@@ -246,7 +248,11 @@ def main():
         action.add_argument("state")
         if name == "next":
             action.add_argument("--from-unit", dest="start")
-    actions.add_parser("report")
+            action.add_argument("--wide", action="store_true")
+    report = actions.add_parser("report")
+    report.add_argument("--proof", action="store_true", help="also return the final rendered report")
+    report.add_argument("--readable", action="store_true", help="display final proof line by line")
+    report.add_argument("--also", action="append", default=[], help="also render an updated design with --proof")
     for action in actions.choices.values():
         action.add_argument("--root", type=Path)
     args = parser.parse_args()
@@ -256,10 +262,23 @@ def main():
         if args.action == "report":
             import document_gate
             data = document_gate.inspect_project(root, report=True)
+            if (args.also or args.readable) and not args.proof:
+                parser.error("--also and --readable require --proof")
+            if args.proof and data["format_ok"]:
+                from acceptance import render
+                names = [document_gate.REPORT.as_posix(), *args.also]
+                if any(name not in data["documents"] for name in names):
+                    raise ValueError("--also must select a checked project-relative design")
+                data["rendered"] = {name: render(root, name, data["documents"][name]["sha256"])
+                                    for name in dict.fromkeys(names)}
             code = int(not data["format_ok"])
         else:
             data, code = coordinate(args, root)
-        print(json.dumps(data, ensure_ascii=False))
+        if args.action == "report" and args.readable:
+            from acceptance import readable
+            print("\n".join(readable(data)))
+        else:
+            print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
         return code
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         parser.error(str(exc))

@@ -134,6 +134,59 @@ def key(entry):
     return f"{entry['file']}:{entry['line']}:{entry['kind']}"
 
 
+def numbered(items):
+    # The digest binds the order of each document's lists, but not JSON object
+    # key order. Use canonical file order even when loading a reordered cache.
+    return enumerate(sorted(items, key=lambda item: item["file"]), 1)
+
+
+def compact_groups(items, bindings):
+    """Factor identical fields, retaining one numbered row per full worklist ID."""
+    groups = {}
+    for n, item in numbered(items):
+        fields = {k: v for k, v in item.items() if k not in ("file", "kind", "line")}
+        if key(item) in bindings:
+            fields["binding"] = {k: v for k, v in bindings[key(item)].items() if k != "id"}
+        # Repeated ranges in reverse case links can dwarf the case IDs.
+        group = item["file"], item["kind"], tuple(fields), tuple(fields.get("reverse", []))
+        groups.setdefault(group, []).append((n, item["line"], fields))
+    for (file, kind, names, _), rows in groups.items():
+        first = rows[0][2]
+        shared = {k: first[k] for k in names if all(fields[k] == first[k] for _, _, fields in rows)}
+        columns = [k for k in names if k not in shared]
+        if shared.get("cues") == []:
+            del shared["cues"]
+        yield dict(file=file, kind=kind, shared=shared, columns=["n", "line", *columns],
+                   rows=[[n, line, *(fields[k] for k in columns)] for n, line, fields in rows])
+
+
+def bundle_decisions(items, decisions):
+    """Resolve only explicit, positive JSON integers against this freshly verified bundle."""
+    if not isinstance(decisions, list):
+        raise ValueError("decisions must be an array")
+    ids = {n: key(item) for n, item in numbered(items)}
+    result = []
+    for record in decisions:
+        if isinstance(record, list):
+            if len(record) not in (3, 4):
+                raise ValueError("expected [n or [n,...], status, basis, optional evidence]")
+            refs, status, basis = record[:3]
+            record = dict(items=refs if isinstance(refs, list) else [refs], status=status,
+                          basis=basis, evidence=record[3] if len(record) == 4 else None)
+        if not isinstance(record, dict) or not isinstance(record.get("items"), list) or not record["items"]:
+            raise ValueError("expected a nonempty array of review items")
+        resolved = []
+        for ref in record["items"]:
+            if isinstance(ref, str):
+                resolved.append(ref)
+            elif type(ref) is int and ref in ids:
+                resolved.append(ids[ref])
+            else:
+                raise ValueError(f"invalid review item number: {ref!r}")
+        result.append(dict(record, items=resolved))
+    return result
+
+
 def reconcile(items, decisions):
     """A group of units can share evidence only when all refer to the same assertion."""
     if not isinstance(decisions, list):
@@ -162,6 +215,55 @@ def reconcile(items, decisions):
     return dict(total=len(known), reviewed=dict(totals), unaccounted=sorted(known - covered))
 
 
+def review_inputs(root, inventory):
+    contents = snapshot_contents(root.resolve(), inventory)
+    canonical = json.dumps(inventory, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest(), worklist(inventory["documents"], contents)
+
+
+def check_record(record, digest):
+    if not isinstance(record, dict) or record.get("inventory_sha256") != digest:
+        raise ValueError("decisions do not match this inventory; review the current snapshot")
+    return record["decisions"]
+
+
+def make_bundle(root, consumers=(), *, files=(), cache_dir=None, compact=True, decisions=None, handoff=None):
+    """Return the worklist or reconciliation and its single underlying design inventory."""
+    from inventory_cache import checksum, inventory as load_inventory
+    from snapshot import snapshot
+    args = argparse.Namespace(root=root, file=files, cache_dir=cache_dir, decisions=decisions is not None)
+    inventory, cache, policy = load_inventory(args, snapshot_contents)
+    digest, items = review_inputs(root, inventory)
+    docs = inventory["documents"]
+    if any(not doc.get("rendering", {}).get("parser") for doc in docs.values()):
+        raise ValueError("template and contract review requires markdown-it-py")
+    project = root.resolve().parent
+    bindings = {b["id"]: b for b in binding_items(docs, project, consumers)}
+    candidate = snapshot(project)
+    digest = checksum([digest, policy, candidate, bindings, sorted(consumers)])
+    if handoff is not None:
+        digest = checksum([digest, handoff])
+    if decisions is not None:
+        records = check_record(decisions, digest)
+        if decisions.get("candidate", candidate) != candidate:
+            raise ValueError("candidate changed; review the current snapshot")
+        report = reconcile(items, bundle_decisions(items, records))
+        return dict(inventory_sha256=digest, candidate=candidate, **report), inventory
+    bundle = dict(inventory_sha256=digest, candidate=candidate, cache=cache,
+                  counts=Counter(i["kind"] for i in items))
+    if compact:
+        bundle["groups"] = list(compact_groups(items, bindings))
+    else:
+        bundle["items"] = []
+        for item in items:
+            k = key(item)
+            row = dict(id=k, **item)
+            if k in bindings:
+                row["binding"] = bindings[k]
+            bundle["items"].append(row)
+    return bundle, inventory
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--root", required=True, type=Path, help="design directory used for the inventory")
@@ -171,49 +273,37 @@ def main():
     scope.add_argument("--file", action="append", help="extract a relative design path, repeatable")
     ap.add_argument("--cache-dir", type=Path, help="explicit ignored path under the project build directory")
     ap.add_argument("--view", choices=("all", "priority", "summary", "bindings", "cases", "bundle"), default="all")
+    ap.add_argument("--compact", action="store_true", help="group bundle rows by file and kind, numbered from 1")
     ap.add_argument("--consumer", action="append", default=[], metavar="MODULE=PATH",
                     help="limit binding source lookup to this consumer’s actual production path; repeatable")
     ap.add_argument("--decisions", type=Path, help="reconcile JSON containing inventory_sha256 and decisions")
     args = ap.parse_args()
+    if args.compact and args.view != "bundle":
+        ap.error("--compact requires --view bundle")
     try:
+        if args.view == "bundle":
+            if args.inventory:
+                raise ValueError("use --all or --file for a self-contained bundle")
+            record = json.loads(args.decisions.read_text(encoding="utf-8")) if args.decisions else None
+            if args.decisions and not isinstance(record, dict):
+                raise ValueError("expected a decision object")
+            bundle, _ = make_bundle(args.root, args.consumer, files=args.file, cache_dir=args.cache_dir,
+                                    compact=args.compact, decisions=record)
+            if args.decisions:
+                del bundle["candidate"]  # Keep the original CLI reconciliation schema.
+            print(json.dumps(bundle, ensure_ascii=False, separators=None if args.decisions else (",", ":")))
+            return int(bool(bundle.get("unaccounted")))
         if args.inventory:
             if args.cache_dir:
                 raise ValueError("use --cache-dir only with --all or --file")
             inventory = json.loads(args.inventory.read_text(encoding="utf-8"))
-            cache, policy = "provided", None
         else:
             from inventory_cache import inventory as load_inventory
-            inventory, cache, policy = load_inventory(args, snapshot_contents)
+            inventory, _, _ = load_inventory(args, snapshot_contents)
         docs = inventory["documents"]
-        contents = snapshot_contents(args.root.resolve(), inventory)
-        # Bind decisions to the exact document set, template rules and extracted items.
-        canonical = json.dumps(inventory, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        items = worklist(docs, contents)
-        if args.consumer and args.view not in ("bindings", "bundle"):
+        digest, items = review_inputs(args.root, inventory)
+        if args.consumer and args.view != "bindings":
             raise ValueError("--consumer applies to --view bindings or bundle")
-        if args.view == "bundle":
-            if args.inventory:
-                raise ValueError("use --all or --file for a self-contained bundle")
-            if any(not doc.get("rendering", {}).get("parser") for doc in docs.values()):
-                raise ValueError("template and contract review requires markdown-it-py")
-            from inventory_cache import checksum
-            from snapshot import snapshot
-            bindings = {b["id"]: b for b in binding_items(docs, args.root.resolve().parent, args.consumer)}
-            candidate = snapshot(args.root.resolve().parent)
-            digest = checksum([digest, policy, candidate, bindings, sorted(args.consumer)])
-            if not args.decisions:
-                units = []
-                for item in items:
-                    k = key(item)
-                    row = dict(id=k, **item)
-                    if k in bindings:
-                        row["binding"] = bindings[k]
-                    units.append(row)
-                print(json.dumps(dict(inventory_sha256=digest, candidate=candidate, cache=cache,
-                                      counts=Counter(i["kind"] for i in items), items=units),
-                                 ensure_ascii=False, separators=(",", ":")))
-                return 0
         if args.view == "bindings":
             bindings = list(binding_items(docs, args.root.resolve().parent, args.consumer))
             if not args.decisions:
@@ -232,20 +322,19 @@ def main():
                 return 0
         if args.decisions:
             record = json.loads(args.decisions.read_text(encoding="utf-8"))
-            if not isinstance(record, dict) or record.get("inventory_sha256") != digest:
-                raise ValueError("decisions do not match this inventory; review the current snapshot")
+            records = check_record(record, digest)
             if args.view in ("bindings", "cases"):
                 required = ({b["id"] for b in bindings} if args.view == "bindings"
                             else {key(item) for item in case_items})
                 decisions = []
-                for decision in record["decisions"]:
+                for decision in records:
                     relevant = [i for i in decision["items"] if i in required]
                     if relevant:
                         decisions.append(dict(decision, items=relevant))
                 items = [i for i in items if key(i) in required]
                 report = reconcile(items, decisions)
             else:
-                report = reconcile(items, record["decisions"])
+                report = reconcile(items, records)
             print(json.dumps(dict(inventory_sha256=digest, **report), ensure_ascii=False))
             return int(bool(report["unaccounted"]))
         if args.view == "summary":

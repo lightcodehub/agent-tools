@@ -1,0 +1,135 @@
+"""Replay only acceptance on a reviewed Outbox input. A replay is not a new end-to-end trial."""
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory, mkdtemp
+
+import benchmark as bench
+import benchmark_compare as compare
+import design_flow as flow
+from benchmark_fixtures import PLUGINS, ROOT, env, write
+
+
+def verify_source(run):
+    dev = run/"developer"
+    if not run.is_relative_to(bench.OUTPUT.resolve()) or not (dev/"project").is_dir():
+        raise ValueError("select a retained delivery under build/validation")
+    if dev.is_symlink() or any(p.is_symlink() or p.name == ".git" or not (p.is_dir() or p.is_file())
+                               for p in dev.rglob("*")):
+        raise ValueError("expected ordinary files in the reviewed developer snapshot")
+    record, marks = flow.checked(dev, "developer")
+    if not all(marks) or not flow.artifact_check(dev/"project", "developer")["format_ok"]:
+        raise ValueError("developer inputs and evidence must have passed review")
+    source = dev/"project"
+    if (source/"tests/test-report.md").exists() or (source/".gitignore").read_text() != "/build/\n__pycache__/\n":
+        raise ValueError("expected the original test fixture without a previous verdict")
+    return record["project_sha256"]
+
+
+def replay(run, timeout):
+    fingerprint = verify_source(run)
+    directory = Path(mkdtemp(prefix="validator-replay-", dir=bench.OUTPUT))
+    print(directory, flush=True)
+    folder = directory/"validator"
+    folder.mkdir()
+    shutil.copytree(run/"developer", directory/"developer")
+    # Only project inputs are visible to the task, not grading keys, previous answers or the old report.
+    with TemporaryDirectory(prefix="flow-") as temp:
+        work = Path(temp).resolve()
+        repo = work/"project"
+        for key, plugin in PLUGINS.items():
+            src = ROOT/"plugins"/plugin
+            shutil.copytree(src/"skills"/key, work/plugin/"skills"/key, ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copyfile(src/"README.md", work/plugin/"README.md")
+        def version():
+            return bench.fingerprint((p for plugin in PLUGINS.values() for p in (work/plugin).rglob("*")), work)
+
+        skill = version()
+        write(repo/".gitignore", "/build/\n__pycache__/\n")
+        write(repo/"README.md", flow.REQUEST)
+        for args in (["init", "-q"], ["add", "."], ["-c", "user.name=Fixture", "-c",
+                     "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"]):
+            subprocess.run(["git", "-C", repo, *args], check=True, env=env())
+        shutil.copytree(directory/"developer/project", repo, dirs_exist_ok=True)
+        if flow.digest(repo) != fingerprint:
+            raise ValueError("copied inputs differ from the reviewed snapshot")
+        request = flow.prompt(work, "validator")
+        write(folder/"prompt.txt", request)
+        before = bench.snapshot(repo)
+        observed = bench.execute(repo, request, folder, timeout)
+        observed.update(stage="validator", skill_sha256=skill, unchanged=skill == version(), model=bench.MODEL,
+                        effort="high", input_sha256=fingerprint)
+        write(folder/"observed.json", observed)
+        after = bench.snapshot(repo, before)
+        observed["outside"] = sorted(k for k in before.keys() | after.keys()
+                                     if before.get(k) != after.get(k) and not flow.allowed("validator", k))
+        shutil.copytree(repo, folder/"project", ignore=shutil.ignore_patterns(".git"))
+        observed["project_sha256"] = flow.digest(folder/"project")
+        write(folder/"observed.json", observed)
+        write(folder/"grades.json", flow.template("validator"))
+        if not observed["ok"] or observed["outside"] or not observed["unchanged"]:
+            return False
+        check = flow.artifact_check(folder/"project", "validator")
+        write(folder/"format.json", check)
+        return check["format_ok"]
+
+
+def assess(run, result):
+    fingerprint = verify_source(run)
+    if not result.is_relative_to(bench.OUTPUT.resolve()) or verify_source(result) != fingerprint:
+        raise ValueError("unmatched replay snapshot")
+    rows = {}
+    for side, root in (("baseline", run), ("replay", result)):
+        folder = root/"validator"
+        record, marks = flow.checked(folder, "validator")
+        if side == "replay" and (record["input_sha256"] != fingerprint or record["model"] != bench.MODEL
+                                 or record["effort"] != "high"):
+            raise ValueError("replay inputs or model changed")
+        if side == "baseline":
+            original = bench.read(run/"delivery.json")
+            if (original["model"] != bench.MODEL or original["effort"] != "high"
+                    or record != original["deliveries"]["outbox"]["calls"][-1]
+                    or record["skill_sha256"] != bench.read(run/"developer/observed.json")["skill_sha256"]):
+                raise ValueError("inconsistent baseline delivery")
+        with (folder/"events.jsonl").open(encoding="utf-8") as stream:
+            if record["usage"] != bench.telemetry(stream):
+                raise ValueError("recorded usage differs from CLI events")
+        check = flow.artifact_check(folder/"project", "validator")
+        marks.insert(2, check["format_ok"])
+        passed = False if False in marks else (None if None in marks else True)
+        rows[side] = dict(passed=passed, verdict=check.get("recorded_verdict"), marks=marks,
+                          skill=record["skill_sha256"], usage=compare.measured(record, None))
+    rows["change_percent"] = compare.change(rows["baseline"]["usage"], rows["replay"]["usage"])
+    rows.update(input_sha256=fingerprint, model=bench.MODEL, effort="high")
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--from-run", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--codex", action="store_true")
+    mode.add_argument("--score", type=Path)
+    parser.add_argument("--timeout", type=int, default=1200)
+    args = parser.parse_args()
+    if not 1 <= args.timeout <= 3600:
+        parser.error("expected 1..3600 seconds")
+    run = args.from_run.resolve()
+    try:
+        if args.codex:
+            return int(not replay(run, args.timeout))
+        if args.score:
+            rows = assess(run, args.score.resolve())
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+            return 0 if rows["replay"]["passed"] else 1
+        print(verify_source(run))
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

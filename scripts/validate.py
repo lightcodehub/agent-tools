@@ -64,7 +64,8 @@ def main():
                           "report_format_cases", "document_gate_cases", "impact", "design_cases",
                           "design_probes_cases", "test_run_cases", "preflight_cases", "engineering_cases",
                           "report_draft_cases", "release_cases", "stack_review", "contracts", "changes", "reports",
-                          "risk_cases", "coordinator", "delivery", "benchmark_cases", "distribution")},
+                          "risk_cases", "coordinator", "compact_contract_cases", "acceptance_cases",
+                          "delivery", "benchmark_cases", "distribution")},
     }
     summary = {"versions": check_distribution(), "python": sys.version, "exit_codes": {}}
     for name, command in commands.items():

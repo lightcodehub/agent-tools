@@ -15,7 +15,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 STDLIB = {"test_run.py", "delivery.py", "review.py", "change_review.py", "contract_review.py", "read_section.py"}
-MARKDOWN = {"report_draft.py", "preflight.py", "handoff.py", "audit_design.py", "document_gate.py", "report_evidence.py", "table_headers.py"}
+MARKDOWN = {"acceptance.py", "report_draft.py", "preflight.py", "handoff.py", "audit_design.py", "document_gate.py", "report_evidence.py", "table_headers.py"}
 REGISTRATION = {"register_skills.py", "scan_skills.py"}
 USAGE = ("usage: run [--no-install] (--ensure | --status | --prune | SCRIPT.py [ARGS...])\n"
          "       run (--rebuild | --prune --apply)")
