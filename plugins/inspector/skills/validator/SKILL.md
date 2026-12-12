@@ -24,6 +24,20 @@ allowed-tools: Read Write Edit Glob Grep LS Bash
 3. 业务复核只取适用证据，优先一次安排相互独立的检查，只取差异、失败和摘要。只审查时不执行项目。允许验证时以隔离副本或临时探针核实疑点，探针优先用标准输入，须落盘时放本轮 `data/{module}/{case-id}/` 并及时清理，`artifacts` 只留命令和结果，禁止在其中写探针源码。设计缺项也要查代码。涉及设计按[设计核验](references/contract-review.md)，文档按[文档核验](references/document-style.md#文档生成修改与核查)。
 4. 正式验收必须执行[完整验收](references/acceptance.md)和[检查项](references/checklist.md)，独立跑完整单元回归、适用集成及必要负向对照。任何规模都不减免。确认阻断或交付事实矛盾为 FAIL，缺必要证据为 INCOMPLETE，全部满足才 PASS。仅核验时止于结论。获准继续时设计缺项交 architect 并重审，代码或测试缺陷交 developer 修复后另起独立复验。
 
+**报告成稿。** 从主模板与适用分节逐项填充。每次生成或更新报告、设计状态后按[模板交付检查](references/document-gate.md)运行 `review.py report --root 项目根`。修复有权改动的格式偏差后复查，不能丢失失败证据。格式未通过不宣称成稿合规，格式通过也不改变技术结论。仅复核或只读时不生成报告。
+
+## 正式验收工具
+
+先独立推导反例。用本插件 `run` 核实[开发交接](references/handoff.md)，再用[合并清单](references/contract-review.md#取证步骤)审查本版设计、契约、用例和调用，无须另装 designer。跨阶段仅复用已核实的静态事实。下列命令按阶段运行，替换真实模块与命令。开发者的回执不能代替[本轮实跑](references/test-run.md)。
+
+```sh
+sh "$run" --no-install contract_review.py --root design-doc --all --view bundle
+sh "$run" --no-install test_run.py --root . --role validator --module 模块 -- 项目测试命令及参数
+sh "$run" --no-install report_draft.py --root . --ut 本轮回执路径
+```
+
+优先使用随包执行器和[报告草稿](references/report-draft.md)，不重复手写同类采证或汇总脚本。只读或不支持的任务按原规则等价核对。完整验收必须实跑，最终结论与未决项由本会话独立核实。
+
 ## 变更协调器
 
 令 `run` 为本 skill 的绝对 `scripts/run`。下例在项目内执行。启动器负责脚本环境；允许准备环境时可去掉 `--no-install`。该选项只禁止安装，**严格只读时不用写入型协调器**，按[只读及特殊范围](references/change-review.md#固定范围)等价核对。

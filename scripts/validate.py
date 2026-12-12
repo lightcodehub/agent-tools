@@ -60,7 +60,10 @@ def main():
         "shared": ["scripts/sync-shared.py", "--check"],
         "registration": ["-m", "unittest", "discover", "-s",
                          "plugins/engineer/skills/discover-skills/scripts/tests", "-q"],
-        **{name: [str(QUALITY / f"{name}.py")] for name in ("runtime", "markdown_cases", "contracts", "changes", "reports",
+        **{name: [str(QUALITY / f"{name}.py")] for name in ("runtime", "markdown_cases", "design_format_cases",
+                          "report_format_cases", "document_gate_cases", "impact", "design_cases",
+                          "design_probes_cases", "test_run_cases", "preflight_cases", "engineering_cases",
+                          "report_draft_cases", "release_cases", "stack_review", "contracts", "changes", "reports",
                           "risk_cases", "coordinator", "delivery", "benchmark_cases", "distribution")},
     }
     summary = {"versions": check_distribution(), "python": sys.version, "exit_codes": {}}

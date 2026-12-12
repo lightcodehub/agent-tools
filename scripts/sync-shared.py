@@ -16,8 +16,28 @@ TARGETS = {
     "scripts/requirements.lock": SKILLS,
     "scripts/read_section.py": ROLES,
     "scripts/delivery.py": ROLES,
+    "scripts/snapshot.py": ROLES,
+    "scripts/coverage_map.py": ROLES,
+    "scripts/preflight.py": ROLES,
+    "references/preflight.md": ROLES,
+    "scripts/test_run.py": ROLES[1:],
+    "scripts/test_results.py": ROLES[1:],
+    "scripts/handoff.py": ROLES[1:],
+    "references/test-run.md": ROLES[1:],
+    "references/handoff.md": ROLES[1:],
+    **{f"scripts/{name}.py": (ARCHITECT, VALIDATOR) for name in (
+        "audit_design", "case_history", "case_locations", "design_impact", "document_format",
+        "rendered_literals", "rendered_prose")},
     "references/delivery.md": ROLES,
-    "scripts/table_headers.py": (ARCHITECT, VALIDATOR),
+    "scripts/table_headers.py": ROLES,
+    "scripts/design_header.py": ROLES,
+    "scripts/case_refs.py": ROLES,
+    "scripts/design_format.py": ROLES,
+    "scripts/document_gate.py": ROLES,
+    "scripts/report_format.py": (VALIDATOR,),
+    "references/document-gate.md": ROLES,
+    **{f"assets/{name}.md": ROLES for name in (
+        "design-index", "design-module", "api-module", "api-service", "visual-spec")},
     "references/coding-conventions.md": ROLES,
     "references/document-style.md": ROLES,
     "references/module-design.md": ROLES,
@@ -34,7 +54,8 @@ def changes():
         data = source.read_bytes()
         for skill in skills:
             target = ROOT / "plugins" / skill / relative
-            if (target.resolve() != target or not target.parent.is_dir()
+            if (target.resolve() != target or not target.parent.parent.is_dir()
+                    or (target.parent.exists() and not target.parent.is_dir())
                     or (target.exists() and not target.is_file())):
                 raise ValueError(f"invalid or linked destination: {target}")
             if not target.exists() or target.read_bytes() != data:
@@ -51,6 +72,7 @@ def main():
     for source, target, data in pending:
         print(f"{source.relative_to(ROOT)} -> {target.relative_to(ROOT)}")
         if args.write:
+            target.parent.mkdir(exist_ok=True)
             out = NamedTemporaryFile(dir=target.parent, delete=False)
             temp = Path(out.name)
             try:

@@ -3,7 +3,7 @@
 
 The worklist is a set of leads, not verdicts. Only the reviewer can establish
 whether the target, reachable implementation branches and test assertions agree.
-Input and output are local JSON; the script writes only to stdout.
+Output goes to stdout. Only --cache-dir opts into writing parsed inputs.
 """
 import argparse
 from bisect import bisect_right
@@ -83,6 +83,12 @@ def worklist(docs, contents):
         issues = doc["format"]
         result.append(dict(file=filename, line=1, kind="文件", template=doc["template"],
                            format=issues, cues=["核对文档结构与模板适用项"] if any(issues.values()) else []))
+        for hint in doc.get("counterexamples", []):
+            result.append(dict(file=filename, line=hint["lines"][0], kind="反例·"+hint["topic"],
+                               text=hint["feature"], case_lines=hint["case_lines"], cues=[hint["check"]]))
+        for finding in doc.get("template_issues", []):
+            result.append(dict(file=filename, line=finding["line"], kind="模板·" + finding["rule"],
+                               text=finding["detail"], cues=["核对强制模板要求及影响范围"]))
         for finding in doc["object_findings"]:
             result.append(dict(file=filename, line=finding["line"], kind="格式·" + finding["rule"],
                                text=finding["detail"], cues=["逐项核实成稿格式"]))
@@ -117,7 +123,7 @@ def worklist(docs, contents):
     grouped = {}
     for item in result:
         k = key(item)
-        if k in grouped and item["kind"].startswith("格式·"):
+        if k in grouped and item["kind"].startswith(("格式·", "模板·")):
             grouped[k]["text"] += "、" + item["text"]
         else:
             grouped[k] = item
@@ -159,22 +165,55 @@ def reconcile(items, decisions):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--root", required=True, type=Path, help="design directory used for the inventory")
-    ap.add_argument("--inventory", required=True, type=Path, help="audit_design.py --view inventory JSON")
-    ap.add_argument("--view", choices=("all", "priority", "summary", "bindings", "cases"), default="all")
+    scope = ap.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--inventory", type=Path, help="audit_design.py --view inventory JSON")
+    scope.add_argument("--all", action="store_true", help="extract all design documents locally")
+    scope.add_argument("--file", action="append", help="extract a relative design path, repeatable")
+    ap.add_argument("--cache-dir", type=Path, help="explicit ignored path under the project build directory")
+    ap.add_argument("--view", choices=("all", "priority", "summary", "bindings", "cases", "bundle"), default="all")
     ap.add_argument("--consumer", action="append", default=[], metavar="MODULE=PATH",
                     help="limit binding source lookup to this consumer’s actual production path; repeatable")
     ap.add_argument("--decisions", type=Path, help="reconcile JSON containing inventory_sha256 and decisions")
     args = ap.parse_args()
     try:
-        inventory = json.loads(args.inventory.read_text(encoding="utf-8"))
+        if args.inventory:
+            if args.cache_dir:
+                raise ValueError("use --cache-dir only with --all or --file")
+            inventory = json.loads(args.inventory.read_text(encoding="utf-8"))
+            cache, policy = "provided", None
+        else:
+            from inventory_cache import inventory as load_inventory
+            inventory, cache, policy = load_inventory(args, snapshot_contents)
         docs = inventory["documents"]
         contents = snapshot_contents(args.root.resolve(), inventory)
         # Bind decisions to the exact document set, template rules and extracted items.
         canonical = json.dumps(inventory, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         items = worklist(docs, contents)
-        if args.consumer and args.view != "bindings":
-            raise ValueError("--consumer applies to --view bindings")
+        if args.consumer and args.view not in ("bindings", "bundle"):
+            raise ValueError("--consumer applies to --view bindings or bundle")
+        if args.view == "bundle":
+            if args.inventory:
+                raise ValueError("use --all or --file for a self-contained bundle")
+            if any(not doc.get("rendering", {}).get("parser") for doc in docs.values()):
+                raise ValueError("template and contract review requires markdown-it-py")
+            from inventory_cache import checksum
+            from snapshot import snapshot
+            bindings = {b["id"]: b for b in binding_items(docs, args.root.resolve().parent, args.consumer)}
+            candidate = snapshot(args.root.resolve().parent)
+            digest = checksum([digest, policy, candidate, bindings, sorted(args.consumer)])
+            if not args.decisions:
+                units = []
+                for item in items:
+                    k = key(item)
+                    row = dict(id=k, **item)
+                    if k in bindings:
+                        row["binding"] = bindings[k]
+                    units.append(row)
+                print(json.dumps(dict(inventory_sha256=digest, candidate=candidate, cache=cache,
+                                      counts=Counter(i["kind"] for i in items), items=units),
+                                 ensure_ascii=False, separators=(",", ":")))
+                return 0
         if args.view == "bindings":
             bindings = list(binding_items(docs, args.root.resolve().parent, args.consumer))
             if not args.decisions:
@@ -217,7 +256,7 @@ def main():
             for item in items:
                 if args.view == "all" or item["cues"]:
                     print(json.dumps(dict(id=key(item), **item), ensure_ascii=False))
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, ImportError) as exc:
         ap.error(str(exc))
     return 0
 

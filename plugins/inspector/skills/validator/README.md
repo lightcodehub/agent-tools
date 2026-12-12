@@ -18,3 +18,7 @@
 [分批审查与复验](references/change-review.md)使用 Python 3.9+ 和 Git，本地读取差异，无需接入托管平台或外部评审服务。工具不可用时保留同等覆盖证据及未核实范围。
 
 完整自动核查另需 designer 提供设计底表。`markdown-it-py` 由[共享工具环境](../../README.md#python-工具环境)准备。复验时提供上轮对账文件、指纹及原始发现，不能用新的首验跳过历史问题。
+
+每次交付按[标准模板检查](references/document-gate.md)核对最终文件。报告及状态回写后须联检，模板、代码和执行证据分别判断。
+
+[项目环境和风险盘点](references/preflight.md)仅用于定位。可按[测试执行器](references/test-run.md)记录实际结果，按[交接规则](references/handoff.md)核对候选。独立验收支持[报告草稿](references/report-draft.md)。

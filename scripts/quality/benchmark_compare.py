@@ -56,14 +56,16 @@ def measured(call, prices):
 
 def aggregate(calls, prices):
     rows = [measured(call, prices) for call in calls]
-    totals, means, unknown = {}, {}, {}
+    totals, subtotals, means, unknown = {}, {}, {}, {}
     for key in rows[0]:
         data = [row[key] for row in rows]
         unknown[key] = data.count(None)
         add = fsum if key in ("elapsed_seconds", "estimated_cost") else sum
-        totals[key] = None if unknown[key] else add(data)
+        reported = [value for value in data if value is not None]
+        subtotals[key] = add(reported) if reported else None
+        totals[key] = None if unknown[key] else subtotals[key]
         means[key] = None if unknown[key] else totals[key] / len(rows)
-    return dict(calls=len(rows), total=totals, mean=means, unknown=unknown)
+    return dict(calls=len(rows), total=totals, known_subtotal=subtotals, mean=means, unknown=unknown)
 
 
 def change(before, after):
@@ -116,10 +118,12 @@ def benchmarks(baseline, candidate, prices=None):
 
 def delivery_cost(run, prices):
     jobs, stages = run["deliveries"], run["stages"]
-    if not isinstance(stages, list) or len(set(stages)) != len(stages) or not all(
+    if not stages or not isinstance(stages, list) or len(set(stages)) != len(stages) or not all(
             isinstance(stage, str) and stage.strip() for stage in stages):
         raise ValueError("expected unique stage names")
     calls, retries, accepted, pending = [], 0, 0, 0
+    first_reviews = []
+    by_stage = {stage: [] for stage in stages}
     for name, job in jobs.items():
         result = job["accepted"]
         if result is not None and type(result) is not bool:
@@ -131,17 +135,41 @@ def delivery_cost(run, prices):
         seen = list(dict.fromkeys(sequence))
         if not set(seen) <= set(stages):
             raise ValueError(f"unknown stage for {name}")
-        if result and (seen != stages or sequence[-1] != stages[-1] or not job.get("evidence", "").strip()):
+        if result and (seen != stages or sequence[-1] != stages[-1] or attempts[-1].get("ok") is False
+                       or not job.get("evidence", "").strip()):
             raise ValueError(f"incomplete accepted delivery: {name}")
+        for call in attempts:
+            by_stage[call["stage"]].append(call)
+        # A final acceptance after rework cannot establish what happened on the first review.
+        reviews = [call for call in attempts if call["stage"] == stages[-1]]
+        if reviews:
+            initial = reviews[0].get("verdict")
+            if initial is not None and initial not in ("PASS", "FAIL", "INCOMPLETE"):
+                raise ValueError(f"unknown first review verdict for {name}")
+            single = len(reviews) == 1 and sequence[-1] == stages[-1]
+            if (initial is not None and single and result is not None and
+                    (initial == "PASS") != result):
+                raise ValueError(f"conflicting review and delivery result for {name}")
+            if reviews[0].get("ok") is False:
+                first_reviews.append(None)
+            elif initial is not None:
+                first_reviews.append(initial == "PASS")
+            else:
+                first_reviews.append(result if single else None)
         accepted += result is True
         pending += result is None
         retries += len(sequence) - len(seen)
         calls.extend(attempts)
     stats = aggregate(calls, prices)
+    n = len(first_reviews)
+    passed = first_reviews.count(True)
+    initial = dict(reached=n, not_reached=len(jobs)-n, passed=passed, not_passed=first_reviews.count(False),
+                   unknown=first_reviews.count(None), rate=passed/n if n and None not in first_reviews else None)
     # Failed jobs and superseded attempts are part of the cost of reaching acceptance.
     per_success = {k: v / accepted if accepted and not pending and v is not None else None
                    for k, v in stats["total"].items()}
     return dict(deliveries=len(jobs), accepted=accepted, pending=pending, retries=retries,
+                first_review=initial, by_stage={k: aggregate(v, prices) if v else None for k, v in by_stage.items()},
                 per_success=per_success, **stats)
 
 
@@ -156,7 +184,8 @@ def deliveries(baseline, candidate, prices=None):
     unknown = [name for name in old if None in (old[name]["accepted"], new[name]["accepted"])]
     return dict(model=left["model"], effort=left["effort"], definition=left["definition"], stages=left["stages"],
                 pairs=list(old), baseline=a, candidate=b, acceptance_regressions=regressions,
-                acceptance_unknown=unknown, per_success_change_percent=change(a["per_success"], b["per_success"]))
+                acceptance_unknown=unknown, per_success_change_percent=change(a["per_success"], b["per_success"]),
+                total_change_percent=change(a["total"], b["total"]))
 
 
 def main():

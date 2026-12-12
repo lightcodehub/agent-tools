@@ -2,12 +2,11 @@
 import re
 from urllib.parse import unquote
 
-from table_headers import split_link
-from rendered_literals import rendered_text
+from table_headers import displayed, split_link
 
 
 def title_of(tokens):
-    titles = [rendered_text(tokens[i + 1]).strip() for i, t in enumerate(tokens or ())
+    titles = [displayed(tokens[i + 1]) for i, t in enumerate(tokens or ())
               if t.type == "heading_open" and t.tag == "h1" and t.level == 0]
     return titles[0] if len(titles) == 1 else ""
 

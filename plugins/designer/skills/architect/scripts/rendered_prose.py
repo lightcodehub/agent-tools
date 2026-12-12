@@ -41,6 +41,22 @@ def table_fields(table):
     return ["".join(n.content for n in cell.children) for cell in table["rows"][0]]
 
 
+def body_labels(token):
+    """Recognise an actual bold field at the start of a rendered line, including a full-width gap."""
+    line = []
+    for node in [*token.children, None]:
+        if node is not None and node.type not in ("softbreak", "hardbreak"):
+            if node.type != "text" or node.content:
+                line.append(node)
+            continue
+        if (len(line) >= 4 and [n.type for n in line[:4]] == ["strong_open", "text", "strong_close", "text"]
+                and re.match(r"^(?:\s*[:：]|\s+)", line[3].content)):
+            content = "".join(n.content for n in line[3:] if n.type != "html_inline")
+            if content.strip().lstrip(":：").strip():
+                yield line[1].content
+        line = []
+
+
 def template_rendering(tokens, spec):
     """Apply the installed template's fields to tables and links in the rendered tree."""
     kind = spec.get("name")
@@ -57,8 +73,8 @@ def template_rendering(tokens, spec):
         key = title.partition(" ")[0].rstrip(".、")
         required = spec.get("fixed_labels", {}).get(key, [])
         if required:
-            labels = {m[1] for t in tokens if t.type == "inline" and t.map and start < t.map[0] + 1 < end
-                      if (m := re.match(r"^\*\*([^*]+)\*\*\s*[:：]", t.content))}
+            labels = {label for t in tokens if t.type == "inline" and t.map and start < t.map[0] + 1 < end
+                      for label in body_labels(t)}
             for label in required:
                 if label not in labels:
                     findings.append(dict(line=start, rule="模板字段待核实", detail=title + " · " + label))

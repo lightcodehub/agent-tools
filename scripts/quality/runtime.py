@@ -100,6 +100,23 @@ class Runtime(unittest.TestCase):
         self.call("--ensure", code=None)
         self.assertFalse(self.cache.exists())
 
+    def test_versioned_python_only(self):
+        # No python3, python, uv or system PATH to mask a missed version.
+        tools = self.root / "bin"
+        (tools / "python3").unlink()
+        self.env["PATH"] = str(tools)
+        for minor in range(9, 16):
+            with self.subTest(minor=minor):
+                alias = tools / f"python3.{minor}"
+                alias.symlink_to(sys.executable)
+                before = self.snapshot()
+                proc = subprocess.run(["/bin/sh", self.scripts / "run", "--status"],
+                                      cwd=self.project, env=self.env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["environments"], [])
+                self.assertEqual(self.snapshot(), before)
+                alias.unlink()
+
     def test_no_install_on_empty_cache_writes_nothing(self):
         before = self.snapshot()
         self.call("--no-install", "--ensure", code=None)

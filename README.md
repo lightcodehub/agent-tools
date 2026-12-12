@@ -25,6 +25,8 @@ flowchart TB
     verify -->|正式交验| audit
 ```
 
+**设计迭代。** 按实际风险说明跨入口约束、状态生效时点、失败后影响和可重试条件。已有用例保留 ID，允许空号。可从[设计影响查询](plugins/designer/skills/architect/references/design-audit.md#迭代影响与编号)定位待修改及仅需回归的功能、接口、用例、实施步骤和验收条件。[六个示例](plugins/designer/skills/architect/references/conditional-design.md#按场景取例)按需取用。
+
 **设计审核。** 成稿交付时，用户可以要求修改、只接收设计，或回复“按这版开发”。若已提前约定审核通过后开工，本版通过即可按原范围实施。
 
 **开发自测。** 只有至少两项大型工作能独立实施和自测、写入范围互不冲突，且扣除协调与验收开销后仍能明显提前交付，才启用并行。主代理先读共用依赖再派工，子代理继承开发上下文，各自读本包详设并自测。主代理复用同版有效回执，统一交验。用户明确只需自测时，交付自测结果即结束。
@@ -38,6 +40,33 @@ flowchart TB
 **需求与修复。** 从原始需求逐项核对设计、实现、测试和独立验收。跨阶段任务可用[交付追踪](shared/references/delivery.md)保存临时进度。原授权内的问题由开发者修复、自测并重新交验，设计变更仍需用户审核。连续两次处理同一问题而无新进展时，保留证据，查清根因再恢复。
 
 **提交前检查。** 设计时列明关键反例，开发时用持久断言验证并逐步自审。validator 默认检查本轮工作树，明确只提交暂存内容时核对暂存版本，避免漏交依赖或用未暂存的修复证明通过。也可按指定提交或 PR 评审。局部结论只覆盖声明范围，整份交付需核对全部差异和跨模块行为。常规评审通过[协调器](plugins/inspector/skills/validator/references/coordinator.md)获取变更、记录证据、恢复中断并核对报告。详见 [validator 用法](plugins/inspector/skills/validator/README.md)。
+
+## 开发与验收工具
+
+代码、测试、配置与设计按实际范围核实。默认工作树的常用路径如下，工具按角色从各自独立安装的 `scripts/run` 启动。严格只读时只做盘点与只读复核。
+
+| 阶段 | 随包工具 | 作用与边界 |
+| --- | --- | --- |
+| 设计 | [项目盘点](shared/references/preflight.md) | 只读识别技术栈、测试入口与变更范围，按影响选择核查深度。设计检查列出需反查的契约与候选用例。 |
+| 开发 | [测试执行](shared/references/test-run.md) | 使用项目命令采集实例、原始日志、时间及候选指纹。空跑、失败、跳过及无法解析分别保留。 |
+| 自测交付 | [交接索引](shared/references/handoff.md) | 预检工作树、文档、测试与证据。核实原始要求、验收条件和实际实例的缺口。 |
+| 独立验收 | [合并审查](plugins/inspector/skills/validator/references/contract-review.md#取证步骤) | inspector 独自生成设计清单，核实实现、调用和断言。可复用解析缓存，最终对账重新提取。 |
+| 报告 | [报告草稿](plugins/inspector/skills/validator/references/report-draft.md) | 仅用 validator 自己的实跑回执整理表格。独立判定后核查正式成稿，工具不直接覆盖它。 |
+
+多次尝试保留在不同的运行目录，按约定清理。脚本能标出证据不一致和待核范围，真实行为、需求语义及是否授权由相应角色核实。暂存、指定提交或 PR 请对其实际快照运行，工作树证据不能替代另一份候选。
+
+## 设计与报告的标准格式
+
+五份设计模板在[共享目录](shared/README.md)维护，随三个角色分发。每次成稿和状态回写都按当前模板核对最终文件。独立验收再用[报告主模板](plugins/inspector/skills/validator/assets/test-report.md)和单元、集成分节核对报告。明确的格式偏差应先修正和复查，业务失败或证据不足仍保留原始结论。
+
+在消费项目根目录，`run` 取所装 skill 的绝对 `scripts/run` 路径。第一条检查设计，第二条由 validator 联检并按需输出结构化 JSON。以下命令只使用已有环境。
+
+```sh
+sh "$run" --no-install document_gate.py --root "$PWD"
+sh "$run" --no-install document_gate.py --root "$PWD" --report --extract
+```
+
+[范围、结果与转换边界](plugins/inspector/skills/validator/references/document-gate.md)说明如何使用源路径、章节、表格、用例和内容指纹。后续转换医疗器械注册资料时，以确认的目标模板逐项映射，应另行核实适用范围、证据和批准状态。脚本不出具注册合规结论。
 
 ## 安装
 
@@ -117,4 +146,4 @@ sh "$skill_dir/scripts/run" --prune
 
 ## 维护与质量基准
 
-[共享文件同步与离线验证](scripts/README.md)由本地驱动和仓库的 [CI](.github/workflows/quality.yml) 执行，不自动调用模型。另有[模型质量基准](scripts/quality/benchmark.md)，可按场景试跑或在授权后进行完整对照。[配对比较](scripts/quality/benchmark.md#离线对比)同时报告质量变化、输入与缓存、输出、工具次数和耗时。端到端比较将返工与失败计入成功交付成本。
+[共享文件同步与离线验证](scripts/README.md)由本地驱动和仓库的 [CI](.github/workflows/quality.yml) 执行，不自动调用模型。另有[模型质量基准](scripts/quality/benchmark.md)，可按场景试跑或在授权后进行完整对照。[配对比较](scripts/quality/benchmark.md#离线对比)同时报告质量变化、输入与缓存、输出、工具次数和耗时。[设计到验收的对照](scripts/quality/benchmark.md#设计到验收的单次对照)按相同需求逐阶段核验。端到端比较按阶段统计用量，区分首次验收与复验，把返工与失败计入成功交付成本。合成样本可另做[独立反例复核](scripts/quality/benchmark.md#设计反例复核)。

@@ -14,6 +14,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        python: ['3.11']
+        include:
+          - os: ubuntu-22.04
+            python: '3.9'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -22,7 +26,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: ${{ matrix.python }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -32,5 +36,8 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/agent-tools"
           "$RUNNER_TEMP/agent-tools/bin/python" -m pip install -r scripts/requirements.txt
+          python -m pip download --only-binary=:all: --no-deps -r shared/scripts/requirements.lock -d "$RUNNER_TEMP/wheels"
+      - name: Check installed plugins from HEAD with the bundled dependency lock
+        run: '"$RUNNER_TEMP/agent-tools/bin/python" -B scripts/quality/release_check.py --commit HEAD --wheelhouse "$RUNNER_TEMP/wheels"'
       - name: Check distribution, references, runtime and regression fixtures
         run: '"$RUNNER_TEMP/agent-tools/bin/python" -B scripts/validate.py'

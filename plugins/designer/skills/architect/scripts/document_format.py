@@ -12,7 +12,7 @@ OPTION = re.compile(r"(?<![\w-])--[A-Za-z][A-Za-z0-9-]*(?![A-Za-z0-9_-])", re.AS
 SYMBOL = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[_.][A-Za-z][A-Za-z0-9_]*)+|(?:[./]|[A-Za-z])[-.A-Za-z0-9_/]*/[A-Za-z0-9_./-]+")
 REFERENCE = re.compile(r"!?\[([^\]\n]+)\](?:\[([^\]\n]*)\])?")
 SECTION = re.compile(r"§\s*\d+(?:\.\d+)*")
-FIELD = re.compile(r"^\s*\*\*([^*]+?)\*\*\s*[:：]\s*(.*)$")
+FIELD = re.compile(r"^\s*\*\*([^*]+?)\*\*(?:\s*[:：]\s*|\s+)(.*)$")
 GENERIC = re.compile(r"^(?:3\.\d+\s+)?(?:函数[/／]方法接口|函数接口|方法接口)$")
 
 

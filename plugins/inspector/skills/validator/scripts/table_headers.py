@@ -196,6 +196,11 @@ def _fallback_scan(lines, issues):
             if issues is not None and len(row) != len(previous[1]):
                 issues.append(dict(line=n, problem="分隔行列数不符，表格未核实"))
         elif table:
+            if table["fields"][0] == "规范项":
+                try:
+                    row[0] = plain_title(row[0])
+                except ValueError:
+                    pass  # Keep the source label when markup cannot be resolved.
             table["rows"].append((n, row))
             table["links"][n] = [inline_links(cell) for cell in row]
             filled = [i for i, cell in enumerate(row) if cell]
@@ -254,8 +259,10 @@ def scan(text, tokens=None, issues=None):
             if n == table["line"]:
                 table["fields"] = values
                 continue
-            table["rows"].append((n, values))
             fields = table["fields"]
+            if fields[0] == "规范项":
+                values[0] = displayed(row[0])
+            table["rows"].append((n, values))
             if issues is not None and "模块标识" in fields:
                 col = fields.index("模块标识")
                 links = table["links"][n][col]
@@ -280,7 +287,7 @@ def scan(text, tokens=None, issues=None):
 # Headers are read from the templates. An absent optional heading does not
 # require a table. Applicability of those headings is checked against the project.
 SECTIONS = {
-    "design-index": {"2.3": False, "3.1": False, "3.3": False, "6.1": True},
+    "design-index": {"2.3": False, "3.1": False, "3.3": False, "5.1": True, "6.1": True},
     "design-module": {"1.1": False, "1.2": False, "1.3": False, "8.2": True, "8.3": True, "10": True},
     "api-service": {"API 模块索引": True},
     "test-report": {"E": True, "F": True},
@@ -306,7 +313,15 @@ def rules_for(kind):
         for table in models:
             key = heading_key(table["section"][-1])
             if key in SECTIONS[part]:
-                rules[key] = (table["fields"], SECTIONS[part][key])
+                labels = None
+                if part == "design-index" and key == "5.1":
+                    labels = [row[0] for _, row in table["rows"]]
+                    if (key in rules or len(table["fields"]) != 3 or len(labels) != 8
+                            or not all(labels) or len(set(labels)) != 8):
+                        raise ValueError("总设计模板 §5.1 须有一张三列八项的代码规范表")
+                rules[key] = (table["fields"], SECTIONS[part][key], labels)
+        if part == "design-index" and "5.1" not in rules:
+            raise ValueError("总设计模板缺少 §5.1 代码规范表")
     return rules
 
 
@@ -322,6 +337,17 @@ def no_risk(heads, visible):
         r"(?:本次|当前|目前|暂|现阶段)?(?:未发现|未识别出?|不存在|没有|无)"
         r"(?:影响(?:总体方案|跨模块实施)(?:[、和或及与](?:总体方案|跨模块实施))?的|已知|重大|相关|新增|跨模块)?风险[。.!！]?",
         body))
+
+
+def no_modules(tokens, section):
+    """A documented empty inventory may replace only its own module summary."""
+    within = False
+    for i, token in enumerate(tokens or ()):
+        if token.type == "heading_open" and token.level == 0:
+            within = token.tag == "h3" and heading_key(displayed(tokens[i+1])) == section
+        if within and token.type == "paragraph_open" and token.level == 0:
+            return bool(re.match(r"^(?:无可枚举模块|模块未知)\s*[，。；、:：]\s*\S+", displayed(tokens[i+1])))
+    return False
 
 
 def module_link_problem(found, file):
@@ -389,10 +415,13 @@ def _check_links(found, file, anchor_cache, *, definition):
     return None
 
 
-def check(path, kind):
+def check(path, kind, *, text=None, tokens=None):
+    """A combined audit supplies its exact snapshot and parsed document."""
     issues, checked = [], []
-    text = path.read_text(encoding="utf-8")
-    tokens = parse_markdown(text)
+    if text is None:
+        text = path.read_text(encoding="utf-8")
+    if tokens is None:
+        tokens = parse_markdown(text)
     heads, tables = scan(text, tokens, issues)
     rules = rules_for(kind)
     present = {heading_key(h["title"]) for h in heads}
@@ -406,11 +435,15 @@ def check(path, kind):
                 groups[key].append(table)
                 break
     anchor_cache = {}
-    for section, (expected, required) in rules.items():
+    for section, (expected, required, labels) in rules.items():
         if not groups[section] and (required or section in present):
             if section == "6.1" and no_risk(heads, dict(visible_lines(text, tokens))):
                 continue
+            if section in ("A.2", "B.2") and no_modules(tokens, section):
+                continue
             issues.append(dict(section=section, problem="缺少模板表格", expected=expected))
+        if labels and len(groups[section]) > 1:
+            issues.append(dict(section=section, line=groups[section][1]["line"], problem="代码规范须使用一张表格"))
         for table in groups[section]:
             checked.append(section)
             if table["fields"] != expected:
@@ -418,6 +451,13 @@ def check(path, kind):
                 continue
             if table["separator_width"] != len(expected) or not table["rows"]:
                 issues.append(dict(section=section, line=table["line"], problem="分隔行列数错误或表格无数据行"))
+            if labels:
+                actual = [row[0] for _, row in table["rows"]]
+                if actual != labels:
+                    line = next((n for i, (n, row) in enumerate(table["rows"])
+                                 if i >= len(labels) or row[0] != labels[i]), table["line"])
+                    issues.append(dict(section=section, line=line, column=expected[0],
+                                       problem="规范项名称、数量或顺序不符", expected=labels, actual=actual))
             for index, (n, cells_in_row) in enumerate(table["rows"]):
                 if len(cells_in_row) != len(expected):
                     issues.append(dict(section=section, line=n, problem="数据行列数不符"))
@@ -461,7 +501,10 @@ def check(path, kind):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    options = ["report"] if (ASSETS / "test-report.md").is_file() else ["design-index", "design-module", "api-service"]
+    options = [name for name in ("design-index", "design-module", "api-service")
+               if (ASSETS / (name + ".md")).is_file()]
+    if (ASSETS / "test-report.md").is_file():
+        options.append("report")
     parser.add_argument("--kind", choices=options, required=True)
     parser.add_argument("document", type=Path)
     args = parser.parse_args()

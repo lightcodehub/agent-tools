@@ -127,7 +127,7 @@ def compare(output, line, field, raw, actual, modules=None):
     output["review"].append(dict(line=line, problem=field + "未给可复算数值，核对盘点范围和统计口径"))
 
 
-def check(report):
+def check(report, *, linked_instances=None):
     report = report.resolve()
     text = report.read_text(encoding="utf-8")
     output = {"issues": [], "review": []}
@@ -218,6 +218,8 @@ def check(report):
         if result:
             group, problem = result
             output[group].append(dict(case=case, href=href, lines=lines, problem=problem))
+        elif linked_instances is not None:
+            linked_instances[case].update(lines)
 
     children = defaultdict(list)
     for (group, file, name), lines in events.items():

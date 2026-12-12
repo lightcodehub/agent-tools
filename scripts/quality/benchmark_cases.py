@@ -279,6 +279,62 @@ class Comparison(unittest.TestCase):
         self.assertEqual(partial["quality"]["status"], "UNKNOWN")
         self.assertTrue(all(v is None for v in partial["targets_met"].values()))
 
+    def test_first_review_counts_and_stage_cost(self):
+        delivery = dict(stages=["build", "verify"])
+        usage = dict(input_tokens=30, cached_input_tokens=10, output_tokens=2)
+        code = dict(stage="build", elapsed=1, usage=usage)
+        check = dict(stage="verify", elapsed=2, usage=usage)
+        retry = [code, dict(check, verdict="FAIL"), code, check]
+        delivery["deliveries"] = dict(
+            good=dict(accepted=True, evidence="report:2", calls=[code, check]),
+            fixed=dict(accepted=True, evidence="report:2", calls=retry),
+            missed=dict(accepted=False, calls=[code, dict(check, verdict="INCOMPLETE")]),
+            stopped=dict(accepted=False, calls=[code]))
+        cost = compare.delivery_cost(delivery, [2, 1, 4])
+        self.assertEqual(cost["first_review"], dict(reached=3, not_reached=1, passed=1, not_passed=2,
+                                                    unknown=0, rate=1/3))
+        self.assertEqual(cost["accepted"], 2)
+        self.assertEqual(cost["by_stage"]["verify"]["total"]["elapsed_seconds"], 8)
+        self.assertAlmostEqual(cost["by_stage"]["verify"]["total"]["estimated_cost"], 4*58/1_000_000)
+        self.assertEqual(cost["total"]["uncached_input_tokens"], 9*20)
+        retry[1]["ok"] = False
+        self.assertIsNone(compare.delivery_cost(delivery, None)["first_review"]["rate"])
+
+    def test_interrupted_cost_is_not_zero_or_imputed(self):
+        stages = ["design", "build", "verify"]
+        calls = [dict(stage=role, elapsed=5, ok=True,
+                      usage=dict(input_tokens=100, cached_input_tokens=30, output_tokens=3)) for role in stages]
+        calls.insert(1, dict(stage="build", ok=False, elapsed=80, exit="timeout", usage={}))
+        job = dict(accepted=True, calls=calls, evidence="report:5")
+        stats = compare.delivery_cost(dict(stages=stages, deliveries={"task": job}), [2, 1, 4])
+        self.assertEqual(stats["total"]["elapsed_seconds"], 95)
+        self.assertEqual(stats["unknown"]["uncached_input_tokens"], 1)
+        self.assertIsNone(stats["total"]["uncached_input_tokens"])
+        self.assertIsNone(stats["per_success"]["estimated_cost"])
+        self.assertEqual(stats["known_subtotal"]["uncached_input_tokens"], 210)
+        self.assertAlmostEqual(stats["known_subtotal"]["estimated_cost"], 3*182/1_000_000)
+        self.assertIsNone(stats["known_subtotal"]["tool_events"])
+        self.assertEqual(stats["by_stage"]["build"]["known_subtotal"]["output_tokens"], 3)
+        self.assertEqual(stats["first_review"]["rate"], 1)
+        self.assertEqual(stats["retries"], 1)
+
+    def test_missing_stage_and_conflicting_verdict(self):
+        job = dict(accepted=False, calls=[dict(stage="build")])
+        delivery = dict(stages=["build", "verify"], deliveries={"job": job})
+        stats = compare.delivery_cost(delivery, None)
+        self.assertIsNone(stats["by_stage"]["verify"])
+        self.assertIsNone(stats["first_review"]["rate"])
+        job["calls"].append(dict(stage="verify", verdict="PASS"))
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            compare.delivery_cost(delivery, None)
+        job["calls"][-1]["verdict"] = "unknown"
+        with self.assertRaisesRegex(ValueError, "verdict"):
+            compare.delivery_cost(delivery, None)
+        job["calls"][-1].update(ok=False, verdict="PASS")
+        job.update(accepted=True, evidence="report:1")
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            compare.delivery_cost(delivery, None)
+
     def test_delivery_includes_failures_and_retries(self):
         first, second = self.before / "flow.json", self.after / "flow.json"
         stages = ["architect", "developer", "validator"]
@@ -290,6 +346,11 @@ class Comparison(unittest.TestCase):
         write(second, dict(flow, deliveries=jobs))
         report = compare.deliveries(first, second)
         self.assertEqual(report["candidate"]["retries"], 2)
+        self.assertEqual(report["total_change_percent"]["elapsed_seconds"], 0)
+        self.assertEqual(report["baseline"]["first_review"]["rate"], 1)
+        self.assertEqual(report["candidate"]["first_review"]["not_reached"], 1)
+        self.assertEqual(report["candidate"]["first_review"]["unknown"], 1)
+        self.assertIsNone(report["candidate"]["first_review"]["rate"])
         self.assertEqual(report["candidate"]["per_success"]["output_tokens"], 120)
         self.assertEqual(report["per_success_change_percent"]["elapsed_seconds"], 100)
         self.assertEqual(report["acceptance_regressions"], ["b"])

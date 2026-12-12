@@ -23,3 +23,7 @@
 将 `skill_dir` 设为所用 skill 的绝对路径。用 `sh "$skill_dir/scripts/run" --ensure` 预先准备并查看环境，`--no-install --ensure` 仅检查。只读、禁止安装或禁止联网时，在脚本名或 `--ensure` 前加 `--no-install`，即使已备好 wheel 也不安装。Windows 无 `sh` 时将 `sh "$skill_dir/scripts/run"` 换为 `py -3 -I -B "<skill目录>/scripts/run.py"`。
 
 查看环境和占用用 `--status`，重建用 `--rebuild`。清理先用 `--prune` 预览，核实没有直接运行环境解释器的进程后才可用 `--prune --apply`。保留各锁的当前环境和上一可用环境，跳过使用中及来源不明的目录。
+
+## 文档格式与复用
+
+按[随包模板检查](skills/validator/references/document-gate.md)核对每次成稿或回写的最终版本。支持只读诊断和按需提取可追溯的结构化内容。

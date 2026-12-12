@@ -14,8 +14,8 @@ import time
 
 
 HERE = Path(__file__).resolve().parent
-STDLIB = {"delivery.py", "review.py", "change_review.py", "contract_review.py", "read_section.py"}
-MARKDOWN = {"audit_design.py", "report_evidence.py", "table_headers.py"}
+STDLIB = {"test_run.py", "delivery.py", "review.py", "change_review.py", "contract_review.py", "read_section.py"}
+MARKDOWN = {"report_draft.py", "preflight.py", "handoff.py", "audit_design.py", "document_gate.py", "report_evidence.py", "table_headers.py"}
 REGISTRATION = {"register_skills.py", "scan_skills.py"}
 USAGE = ("usage: run [--no-install] (--ensure | --status | --prune | SCRIPT.py [ARGS...])\n"
          "       run (--rebuild | --prune --apply)")
@@ -350,7 +350,10 @@ def main(args, stack):
         python, backend = override, "external"
         if ensure and not healthy(python, {}):
             raise ValueError("AGENT_TOOLS_PYTHON cannot load the tool dependencies")
-    elif (script in STDLIB and not (script == "review.py" and tail[:1] == ["report"])) or any(arg in ("-h", "--help") for arg in tail):
+    elif ((script in STDLIB and not (script == "review.py" and tail[:1] == ["report"])
+           and not (script == "contract_review.py" and "--inventory" not in tail))
+          or (script == "preflight.py" and "--plan" in tail)
+          or any(arg in ("-h", "--help") for arg in tail)):
         python, backend = sys.executable, "stdlib"
     else:
         selected = managed(no_install, rebuild, stack, held)

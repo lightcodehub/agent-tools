@@ -61,6 +61,15 @@ MODULE = """# 模块：甲
 | --- | --- | --- | --- |
 | 下单 | [写入](#put)完成 | `a-UT-001` | ⏳ 待实现 |
 """
+LABELS = ["规范依据与检查", "命名与接口风格", "类型与数据约定", "错误处理",
+          "资源与执行", "配置与依赖使用", "日志", "注释与接口说明"]
+
+
+def standards(labels):
+    return ("| 规范项 | 项目约定或有效引用 | 适用范围与核验方式 |\n| --- | --- | --- |\n"
+            + "".join(f"| {name} | 项目规范 | 接口核验 |\n" for name in labels))
+
+
 INDEX = """# 总设计
 
 ### 3.1 模块与代码组织
@@ -69,6 +78,11 @@ INDEX = """# 总设计
 | :-: | --- |
 | [`a`](./a/index.md) | 管理订单 |
 
+## 5. 公共开发与验证约定
+
+### 5.1 代码规范
+
+""" + standards(LABELS) + """
 ## 6. 风险与待确认事项
 
 ### 6.1 风险与应对
@@ -219,6 +233,55 @@ class MarkdownChecks(unittest.TestCase):
             self.index.write_text(INDEX.replace("未发现影响总体方案或跨模块实施的风险。", bad), encoding="utf-8")
             result = parser.check(self.index, "design-index")
             self.assertTrue(any(i.get("section") == "6.1" for i in result["issues"]))
+
+    def test_standard_names_and_order(self):
+        ordered = standards(LABELS)
+        self.index.write_text(INDEX.replace("| 日志 |", "| **日志** |"))
+        for fallback in (False, True):
+            result = self.tables("design-index", self.index, fallback=fallback)
+            self.assertIn("5.1", result["checked"])
+            self.assertFalse(result["issues"])
+        for labels in (LABELS[:-1], LABELS + ["日志"], [LABELS[1], *LABELS[1:]],
+                       [LABELS[1], LABELS[0], *LABELS[2:]], ["编码依据", *LABELS[1:]]):
+            with self.subTest(labels=labels):
+                self.index.write_text(INDEX.replace(ordered, standards(labels)))
+                result = parser.check(self.index, "design-index")
+                errors = [i for i in result["issues"] if i.get("column") == "规范项"]
+                self.assertEqual(len(errors), 1, result)
+                self.assertEqual(errors[0]["expected"], LABELS)
+                self.assertEqual(errors[0]["actual"], labels)
+                self.assertGreater(errors[0]["line"], 0)
+        self.assertTrue(self.tables("design-index", self.index, fallback=True, expected=1)["issues"])
+
+    def test_one_required_standards_table(self):
+        ordered = standards(LABELS)
+        for source in (INDEX.replace("### 5.1 代码规范\n\n" + ordered, ""),
+                       INDEX.replace(ordered, "无特殊规范。"),
+                       INDEX.replace(ordered, ordered + "\n" + ordered),
+                       INDEX.replace("规范项 |", "项目 |"),
+                       INDEX.replace("日志 | 项目规范", "日志 | ")):
+            with self.subTest(document=source):
+                self.index.write_text(source)
+                issues = parser.check(self.index, "design-index")["issues"]
+                self.assertTrue(any(i.get("section") == "5.1" for i in issues), issues)
+
+    def test_template_feature_and_signature_scope(self):
+        args = A / "read_section.py", "--root", A.parent, "assets/design-module.md"
+        headings = json.loads(self.command(*args))["sections"]
+        feature = next(h for h in headings if h["heading"].startswith("3.1"))
+        self.assertEqual(feature["level"], 3)
+        self.assertRegex(feature["heading"], r"^3\.1\s+\S")
+        children = [h for h in headings if h["level"] == 4 and feature["start"] < h["start"] <= feature["end"]]
+        self.assertEqual([h["heading"] for h in children[-2:]], ["行为规则", "验证关联"])
+        signature = children[0]
+        self.assertTrue(signature["aliases"])
+        api = self.command(*args, "--anchor", signature["aliases"][0])
+        self.assertIn("**错误**", api)
+        self.assertNotIn("**处理规则**", api)
+        self.assertNotIn("**失败行为**", api)
+        feature_text = self.command(*args, "--anchor", feature["aliases"][0])
+        for label in ("**处理规则**", "**失败行为**", "#### 验证关联"):
+            self.assertIn(label, feature_text)
 
     def test_group_header(self):
         self.assertFalse(self.tables("design-module", self.module)["issues"])

@@ -254,13 +254,9 @@ def main():
         root = args.root or Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().rstrip("\n"))
         root = root.resolve(strict=True)
         if args.action == "report":
-            import report_evidence
-            import table_headers
-            report = root / "tests/test-report.md"
-            headers = table_headers.check(report, "report")
-            evidence = report_evidence.check(report)
-            data = dict(headers=headers, evidence=evidence)
-            code = int(bool(headers["issues"] or evidence["issues"]))
+            import document_gate
+            data = document_gate.inspect_project(root, report=True)
+            code = int(not data["format_ok"])
         else:
             data, code = coordinate(args, root)
         print(json.dumps(data, ensure_ascii=False))

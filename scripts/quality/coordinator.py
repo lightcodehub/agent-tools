@@ -298,8 +298,11 @@ class Coordinator(unittest.TestCase):
         self.assertTrue(data["headers"]["issues"])
         self.assertFalse(data["evidence"]["issues"])
         write(report, REPORT_START + REPORT_END)
-        good = self.cli("report", "--root", self.repo)
+        # Correct partial tables and links still do not constitute the standard report.
+        good = self.cli("report", "--root", self.repo, code=1)
         self.assertFalse(good["headers"]["issues"] or good["evidence"]["issues"])
+        self.assertFalse(good["format_ok"])
+        self.assertTrue(any(i["file"] == "tests/test-report.md" for i in good["issues"]))
         wrong = REPORT_START.replace("UT-001", "UT-999") + REPORT_END
         write(report, wrong)
         self.assertTrue(self.cli("report", "--root", self.repo, code=1)["evidence"]["issues"])

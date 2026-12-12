@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inventory template sections, table fields and contract locators. Output JSON to stdout.
+"""Inventory template sections, risks, table fields and contract locators. Output JSON to stdout.
 
 This is a worklist, not a compliance verdict. A source/requirement/test review
 is needed even when every structural check passes. Complex Markdown and custom
@@ -16,11 +16,16 @@ import sys
 from urllib.parse import unquote
 
 sys.dont_write_bytecode = True
+from coverage_map import leads
+from case_history import compare as compare_cases
 from document_format import check_objects, project_file_references
+from document_gate import check_body
 from design_header import check_header, header_schema, title_of
-from case_locations import check_cases, definition_role, external_case_references
+from case_locations import feature_title, CASE_ID, check_cases, definition_role
+from design_impact import collect_callers, definitions, impact, references
 from rendered_prose import collect_declarations, parse_tokens, review_rendering
 from read_section import sections
+from table_headers import check as check_headers
 from table_headers import document_links, module_link_problem, no_risk, scan, split_link, visible_lines
 
 
@@ -168,22 +173,46 @@ def audit(text, spec, tokens, file):
                 shared_entries={k:v for k,v in shared_entries.items() if len(v)>1})
 
 
-def main():
+def check_document(path, text, tokens, doc, blocks):
+    """One projection of the existing checks. Keep every rendered node in reading order."""
+    kind = (doc["template"] or "").removesuffix(".md")
+    headers = {}
+    if kind in ("design-index", "design-module", "api-service"):
+        headers = check_headers(path, kind, text=text, tokens=tokens)
+        headers.pop("file", None)
+    # Plain strings preserve text nodes. All other node types keep their value, including link URLs.
+    rows = [[b["line"], b["end"], b["column"],
+             *[value if label == "text" else [label, value] for label, value in b["nodes"]]] for b in blocks]
+    return dict(template=doc["template"], **doc["rendering"], headers=headers,
+                template_issues=check_body(text, tokens, kind), counterexamples=leads(doc, text),
+                findings=doc["object_findings"], review=doc["format"], rendered=rows)
+
+
+def main(argv=None, *, collect=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path, help="Project design-document directory")
     scope = parser.add_mutually_exclusive_group(required=True)
     scope.add_argument("--file", action="append", help="Audit a changed or impacted document relative to --root; repeat for each")
     scope.add_argument("--all", action="store_true", help="Audit the whole design-document directory")
-    parser.add_argument("--view", choices=["summary","inventory","contracts","format","rendered"], default="summary")
-    args = parser.parse_args()
+    parser.add_argument("--view", choices=["summary","inventory","contracts","format","rendered","impact","check"], default="summary")
+    parser.add_argument("--case", help="In impact view, select a single complete UT or IT ID")
+    parser.add_argument("--previous-root", type=Path, help="Compare case IDs to matching previous module documents in impact view")
+    args = parser.parse_args(argv)
+    if args.case is not None and (args.view != "impact" or not CASE_ID.fullmatch(args.case)):
+        parser.error("--case requires --view impact and a full case ID such as orders-UT-001")
     root = args.root.resolve()
+    previous = args.previous_root.resolve() if args.previous_root else None
+    if previous and (args.view != "impact" or previous == root or not previous.is_dir() or args.case):
+        parser.error("--previous-root requires a different design directory and --view impact without --case")
     if not root.is_dir():
         parser.error("design-document directory does not exist")
     files = [root / name for name in args.file] if args.file else sorted(root.rglob("*.md"))
     if not files or any(not f.resolve().is_relative_to(root) or not f.is_file() for f in files):
         parser.error("expected Markdown files within the authorized design directory")
-    specs = {f.name: schema(f.read_text(encoding="utf-8"), f.name) for f in ASSETS.glob("*.md")}
+    specs = {f.name: schema(f.read_text(encoding="utf-8"), f.name) for f in sorted(ASSETS.glob("*.md"))
+             if not f.stem.endswith("test-report")}
     docs = {}
+    callers = defaultdict(list)
     anchor_cache = {}
     contents = {}
     hashes = {}
@@ -236,6 +265,12 @@ def main():
         if content is None:
             parser.error("document disappeared during inventory: " + str(file.relative_to(root)))
         parsed[file] = parse_tokens(content)
+
+    @lru_cache(maxsize=None)
+    def case_index(path):
+        tokens = parsed[path] if path in parsed else parse_tokens(read_document(path))
+        return definitions(path.parent.name, tokens)
+
     @lru_cache(maxsize=None)
     def parent_title(path):
         if not path.resolve().is_relative_to(root):
@@ -251,14 +286,22 @@ def main():
         text = read_document(file)
         case_rows = []
         template = infer_template(Path(name))
-        rendering, render_findings, blocks = review_rendering(text, include_nodes=args.view == "rendered",
-                    project_names=project_names, spec=specs.get(template), tokens=tokens, declarations=declarations)
-        render_findings.extend(check_header(file, root, tokens, specs.get(template), parent_title))
-        links = list(document_links(tokens, text))
-        for line, _, href in links:
-            if split_link(href) is None:
-                render_findings.append(dict(line=line, rule="链接地址无效", detail=href))
-        if template == "design-module.md":
+        if args.view == "impact":
+            if template != "design-module.md":
+                continue
+            if tokens is None:
+                docs[name] = dict(findings=[dict(line=1, rule="未解析文档", detail="缺少 markdown-it-py")])
+                continue
+            render_findings = []
+        else:
+            rendering, render_findings, blocks = review_rendering(text, include_nodes=args.view in ("rendered", "check"),
+                        project_names=project_names, spec=specs.get(template), tokens=tokens, declarations=declarations)
+            render_findings.extend(check_header(file, root, tokens, specs.get(template), parent_title))
+            links = list(document_links(tokens, text))
+            for line, _, href in links:
+                if split_link(href) is None:
+                    render_findings.append(dict(line=line, rule="链接地址无效", detail=href))
+        if template == "design-module.md" and tokens is not None:
             @lru_cache(maxsize=None)
             def classify(href):
                 target, matches = link_target(file, href)
@@ -268,10 +311,16 @@ def main():
                 kind = infer_template(target.relative_to(root))
                 role = definition_role(kind, hierarchy, specs.get(kind, {}).get("headings", []))
                 owner = next((h["start"] for h in hierarchy if h["level"] == 3 and
-                              re.match(r"^3\.\d+\s+", h["heading"])), None) if target == file else None
+                              feature_title(h["heading"])), None) if target == file else None
                 return role, owner
 
-            render_findings.extend(check_cases(tokens, classify, case_rows if args.view == "inventory" else None))
+            render_findings.extend(check_cases(tokens, classify,
+                                  case_rows if args.view in ("inventory", "impact") else None))
+            for i, token in enumerate(tokens):
+                if token.type == "heading_open" and token.tag == "h3" and re.fullmatch(
+                        r"3\.\d+[.、]?", tokens[i+1].content.strip()):
+                    render_findings.append(dict(line=token.map[0]+1, rule="功能标题缺少名称",
+                                                detail="功能序号后应写明业务动作"))
 
             @lru_cache(maxsize=None)
             def case_source(href):
@@ -281,10 +330,34 @@ def main():
                 for heading in matches[0]:
                     category = {"8.2": "UT", "8.4": "IT"}.get(section_key(heading["heading"]))
                     if category:
-                        return target.parent.name, category
+                        leaf = matches[0][-1]
+                        return target.parent.name, category, case_index(target)[0], (leaf["start"], leaf["end"])
                 return None
 
-            render_findings.extend(external_case_references(tokens, file.parent.name, case_source))
+            refs, issues = references(file.parent.name, tokens, case_index(file), case_source)
+            render_findings.extend(issues)
+            if args.view == "impact":
+                heads, tables = scan(text, tokens=tokens)
+                def resolve_document(href):
+                    target, _ = link_target(file, href)
+                    return str(target.relative_to(root)) if target else None
+
+                collect_callers(callers, name, tables, resolve_document)
+                projection = impact(heads, tables, case_rows, refs, render_findings, args.case,
+                                    lambda href: classify(href)[1])
+                if projection is not None:
+                    if previous:
+                        try:
+                            history, problems = compare_cases(previous, name, tokens, case_index(file)[0])
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            problems = [dict(line=1, rule="无法比较旧版", detail=str(exc))]
+                            history = None
+                        projection["findings"].extend(problems)
+                        if history and projection["findings"]:
+                            history["next_number"] = None
+                        projection["history"] = history
+                    docs[name] = projection
+                continue
         if args.view == "rendered":
             docs[name] = dict(rendering=rendering, findings=render_findings, blocks=blocks)
             continue
@@ -320,7 +393,15 @@ def main():
         for entry in doc["contracts"]:
             for link in entry["links"]:
                 link.update(resolved.get(link["href"], {}))
-        if args.view == "format":
+        if args.view == "inventory" and template:
+            doc["template_issues"] = check_body(text, tokens, template.removesuffix(".md"))
+            doc["counterexamples"] = leads(doc, text)
+        if args.view == "check":
+            try:
+                docs[name] = check_document(file, text, tokens, doc, blocks)
+            except (OSError, ValueError) as exc:
+                parser.error(str(exc))
+        elif args.view == "format":
             if doc["object_findings"]:
                 docs[name] = doc["object_findings"]
         elif args.view=="summary":
@@ -334,12 +415,27 @@ def main():
             docs[name]=doc["contracts"]
         else:
             docs[name]=doc
+    if args.view == "check":
+        # The raw inventory is intentionally a separate versioned protocol for contract_review.py.
+        print(json.dumps(dict(sha256=hashes, documents=docs), ensure_ascii=False, separators=(",", ":")))
+        return int(any(not doc["parser"] or not doc["template"] or doc["findings"]
+                       or doc["template_issues"] or doc["headers"].get("issues") for doc in docs.values()))
+    if args.view == "impact":
+        for name, doc in docs.items():
+            if name in callers:
+                doc["referenced_by"] = callers[name]
+        print(json.dumps(dict(documents=docs, case=args.case,
+                         limit="仅列所选模块文档的直接线索。依赖及调用方属模块级候选，须核对原始需求、真实调用及断言。"),
+                         ensure_ascii=False))
+        return int(not docs or any(doc["findings"] for doc in docs.values()))
     if args.view == "rendered":
         print(json.dumps(docs, ensure_ascii=False))
         return int(any(not doc["rendering"]["parser"] for doc in docs.values()))
     output = dict(templates=specs if args.view == "inventory" else list(specs), documents=docs)
     if args.view == "inventory":
         output["snapshot"] = dict(version=2, scope="all" if args.all else "files", sha256=hashes)
+    if collect and args.view == "inventory":
+        return output
     if args.view == "format":
         print(json.dumps(docs, ensure_ascii=False, indent=2))
         return int(bool(docs))
