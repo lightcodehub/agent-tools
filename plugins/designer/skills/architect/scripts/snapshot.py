@@ -122,8 +122,7 @@ def verify_receipt(root, path, *, role="developer", candidate=None, require_pass
         raise ValueError("missing or changed test log")
     require_ignored(root, log)
     if cases or "events" in item:
-        from test_results import parse
-        from test_run import verdict
+        from test_results import parse, verdict
         if not isinstance(item.get("events"), str):
             raise ValueError("missing observed test events")
         events = local(root, item["events"])

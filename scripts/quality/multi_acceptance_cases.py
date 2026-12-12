@@ -28,10 +28,12 @@ def command(module, suite="unit"):
             "discover", "-s", f"tests/{module}/{suite}", "-v"]
 
 
-def complete(path):
+def complete(path, dates=None):
     before, step = path.read_text().split("## 9. ", 1)
     plan, criteria = step.split("## 10. ", 1)
     before = before.replace("模块状态: ⏳ 待实现", "模块状态: ✅ 已完成")
+    for key, day in (dates or {}).items():
+        before = re.sub(rf"(?m)^(\| `{re.escape(key)}` \|.*)⏳ 待实现", rf"\g<1>✅ 已完成 ({day})", before)
     before = before.replace("⏳ 待实现", "✅ 已完成 (自测日期未知)")
     path.write_text(before + "## 9. " + plan + "## 10. " + criteria.replace("⏳ 待实现", "✅ 已完成"))
 
@@ -132,9 +134,12 @@ class Entry(unittest.TestCase):
 
     def test_with_developer_handoff(self):
         args = []
+        self.dates = {}
         for module, kind in (("订单", "unit"), ("计价", "unit"), ("订单", "integration")):
             rec = self.project.cli("--role", "developer", *command(module, kind), command="test_run.py")
             args.extend(["--receipt", rec["receipt"]])
+            tag = "IT" if kind == "integration" else "UT"
+            self.dates[f"{module}-{tag}-001"] = json.loads((self.root/rec["receipt"]).read_text())["ended_at"][:10]
         index = self.project.cli(*args, "--request", "README.md", "--map", self.mapping, command="handoff.py")
         self.assertEqual(index["matched_cases"], 3)
         self.accept(MODULES, handoff=True)
@@ -190,11 +195,20 @@ class Entry(unittest.TestCase):
         draft = (self.root/result["draft"]).read_text()
         self.project.fixture.report.write_text(draft)
         for path in self.designs.values():
-            complete(path)
+            complete(path, self.dates if handoff else None)
         summary = json.loads(self.cli("check", session).splitlines()[0])
         self.assertEqual(summary["evidence"]["rows"], {"A": {"PASS": 2}, "B": {"PASS": 1}})
         self.assertEqual(summary["active"], result["active"])
         self.assertFalse(summary["status_gaps"])
+        if handoff:
+            path = self.designs["订单"]
+            original = path.read_text()
+            dates = self.dates["订单-IT-001"]
+            for replacement in ("2099-01-01", "自测日期未知"):
+                path.write_text(original.replace(f"({dates})", f"({replacement})"))
+                gaps = json.loads(self.cli("check", session, code=1).splitlines()[0])["status_gaps"]
+                self.assertIn("订单-IT-001", {g["case"] for g in gaps})
+            path.write_text(original)
         self.assertIn("](../design-doc/订单/index.md#10-验收标准) | `订单-IT-001` PASS | PASS", draft)
         for module in order:
             self.assertIn(f"`tests/{module}/unit/test_order.py` | `{TARGET}` | PASS", draft)

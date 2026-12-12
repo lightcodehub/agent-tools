@@ -134,6 +134,7 @@ def start(root, args):
     if not handoff:
         prepared["handoff"] = "缺开发交接，独立核对需求、快照及自测证据"
     history = run_history.collect(root)
+    self_test_dates = review_readback.self_test_dates(root, index, history, before)
     risks = active_checks.plan(inventory, patches)
     documents = {name: review_readback.capture(root, name, doc)[0]
                  for name, doc in inventory["rendered"].items()}
@@ -147,7 +148,8 @@ def start(root, args):
         pages.append(digest(body))
     state = dict(candidate=inventory["candidate"], inventory_sha256=inventory["inventory_sha256"], started=started,
                  handoff_sha256=index.get("sha256") if index.get("verified") else None,
-                 documents=documents, history=history, risks=risks, checkout=original, single_submission=True,
+                 documents=documents, history=history, self_test_dates=self_test_dates,
+                 risks=risks, checkout=original, single_submission=True,
                  checkpoint=file_sha(work/"review.json"), handoff=handoff, consumers=args.consumer,
                  prior_runs=sorted(p.name for p in work.parent.parent.iterdir()),
                  pages=pages, batches={bid:[u["id"] for u in units] for bid,units in patches.items()})
@@ -255,26 +257,30 @@ def report_facts(body, design, ledger, negatives, session, active=None):
     return facts
 
 
-def verified_checks(root, folder, state, proofs, normal, integration, record, positive):
+def verified_checks(root, folder, state, proofs, normal, integration, record, positive, *, mapping=None, matches=None):
     """Require the same test origin, including for supplemental, unnumbered negatives."""
     import negative
+    from coverage_map import match_cases
     risks = state.get("risks", {})
     active = active_checks.resolve(root, folder, risks, proofs, normal, record.get("risks", []), positive)
     if positive:
         targets = negative.check_targets(root, proofs, normal, integration=integration)
+        if mapping is not None:
+            matches = match_cases(root, normal, mapping)
         for key, items in active["evidence"].items():
             if not risks[key].get("scope", "").startswith("8.4"):
                 continue
             for item in items:
                 if item["kind"] == "variant" and not (integration or set()).intersection(targets[item["log"]]):
                     raise ValueError(f"{key}: §8.4 must match a passing integration test from --it")
-    return active
+        active_checks.verify_targets(risks, active, targets, integration or set(), matches)
+    return active, matches
 
 
 def finish(root, args, record):
     import negative
-    from report_draft import draft, has_pending
-    from report_format import check_report
+    from report_draft import draft, has_pending, read_mapping
+    from report_format import FINDING_CONFLICT, check_report
     from table_headers import parse_markdown
     folder, state = load(root, args.session)
     seal = local(root, folder/"closed.json")
@@ -317,7 +323,11 @@ def finish(root, args, record):
     if len({p["run_id"] for p in proofs}) != len(proofs):
         raise ValueError("duplicate negative run")
     integration = {rec["run_id"] for rec in normal[len(args.ut):]}
-    active = verified_checks(root, folder, state, proofs, normal, integration, record, positive)
+    mapping = args.mapping or state["handoff"]
+    # Resolve the reviewed associations once. The fault check and the report must
+    # refer to the same instances, even when --map lives outside the Git snapshot.
+    active, matches = verified_checks(root, folder, state, proofs, normal, integration, record, positive,
+                                      mapping=read_mapping(root, mapping, state["candidate"]) if positive else None)
     plan = changes(record, state)
     plan["integration"]["counterexamples"].extend(active["examples"])
     path = folder/"report-draft.md"
@@ -336,9 +346,12 @@ def finish(root, args, record):
 
     def prepare_report(ledger):
         facts = report_facts(reviewed, design, ledger, proofs, args.session, active)
-        body = draft(root, args.ut, args.it, args.mapping or state["handoff"], args.no_it,
-                     facts=facts, require_pass=positive)
+        body = draft(root, args.ut, args.it, mapping, args.no_it,
+                     facts=facts, require_pass=positive, resolved_matches=matches)
         issues = check_report(body, parse_markdown(body), Path(__file__).resolve().parent.parent/"assets")
+        conflict = next((item for item in issues if item["rule"] == FINDING_CONFLICT), None)
+        if conflict:
+            raise ValueError(conflict["detail"])
         pending = [i for i, line in enumerate(body.splitlines(), 1) if has_pending(line)]
         if positive and (issues or pending):
             raise ValueError(f"complete the report before PASS: pending lines {pending}; issues {issues[:6]}")
@@ -368,7 +381,7 @@ def finish(root, args, record):
     hashes = {p:file_sha(local(root, p)) for p in bound}
     hashes.update(active["logs"])
     review.publish(submission, versioned(dict(input=record, normal=args.ut+args.it, negative=args.negative,
-                 integration=sorted(integration),
+                 integration=sorted(integration), matches=matches,
                  active=active, preview=preview, no_negative=args.no_negative, hashes=hashes)))
     review.publish(seal, dict(session=args.session, submission_sha256=file_sha(submission)))
     output = dict(changes=change, design=design, active=active["summary"],
@@ -387,6 +400,7 @@ def check(root, args):
     """Check the report that was actually saved, including the sources of the decision."""
     import negative
     import document_gate
+    import report_consistency
     folder, state = load(root, args.session)
     submission = local(root, folder/"submission.json")
     if state.get("single_submission"):
@@ -409,8 +423,16 @@ def check(root, args):
     verdict = (data.get("recorded_verdict") or {}).get("value")
     report = document_gate.REPORT.as_posix()
     output = []
-    if data["format_ok"]:
-        text = (root/report).read_text(encoding="utf-8")
+    documents_checked = data["format_ok"]
+    if documents_checked:
+        draft = local(root, folder/"report-draft.md")
+        raw = draft.read_bytes()
+        if digest(raw) != sub["hashes"].get(draft.relative_to(root).as_posix()):
+            raise ValueError("draft is not bound to this submission")
+        saved = local(root, report).read_bytes()
+        if digest(saved) != data["documents"][report]["sha256"]:
+            raise ValueError("report changed during verification")
+        text = saved.decode("utf-8")
         if verdict != sub["input"]["report"]["fields"]["技术验收"]:
             raise ValueError("report verdict differs from submitted decision")
         if state["candidate"] not in text or read(folder/"result.json")["result_sha256"] not in text:
@@ -424,14 +446,14 @@ def check(root, args):
                 raise ValueError("missing independent run ID: " + rec["run_id"])
         if "risks" in state:
             integration = set(sub["integration"]) if "integration" in sub else None
-            active = verified_checks(root, folder, state, proofs, normal, integration,
-                                     sub["input"], verdict == "PASS")
+            active, _ = verified_checks(root, folder, state, proofs, normal, integration,
+                                        sub["input"], verdict == "PASS", matches=sub.get("matches"))
             if active != sub.get("active"):
                 raise ValueError("active check evidence changed")
             data["active"] = active["summary"]
         documents = data["documents"]
         if verdict == "PASS":
-            data["status_gaps"] = list(review_readback.pending_status(root, documents))
+            data["status_gaps"] = list(review_readback.pending_status(root, documents, state))
         extra = {}
         for name in dict.fromkeys(args.also):
             if name in documents:
@@ -464,11 +486,14 @@ def check(root, args):
         if args.since:
             data["since"] = args.since
             data["changed_designs"] = changed
+        for issue in report_consistency.differences(raw.decode("utf-8"), text, legacy="matches" not in sub):
+            data["issues"].append(dict(file=report, **issue))
+        data["format_ok"] = not data["issues"]
     if snapshot(root) != state["candidate"] or ("checkout" in state and checkout(root) != state["checkout"]):
         raise ValueError("candidate changed during report check")
     if "checkout" in state:
         data["verified"] = ["HEAD", "index", "candidate", "evidence"] if data["format_ok"] else ["HEAD", "index", "candidate"]
-    if data["format_ok"] and any(file_sha(local(root, name)) != entry["sha256"]
+    if documents_checked and any(file_sha(local(root, name)) != entry["sha256"]
                                  for name, entry in data["documents"].items()):
         raise ValueError("document changed during report check")
     print("\n".join(chain(acceptance.readable(data), output)))

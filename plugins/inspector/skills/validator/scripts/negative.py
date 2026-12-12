@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 
 from delivery import check, digest
 from snapshot import file_sha, git, local, project, require_ignored, snapshot
+from test_origin import case_origins, case_suites, check_owner, legacy_source, test_origin
 from test_results import events, parse
 from test_run import OBSERVER, execute, now, prepare
 
@@ -152,58 +153,6 @@ def attempt(root, folder, files, argv, spec, key, timeout, replacement=None):
         shutil.rmtree(local(root, data))
 
 
-def legacy_source(argv, name):
-    """Recover a conventional unittest path only for receipts predating source observations."""
-    parts = name.split(" ", 1)[0].split(".")[:-2]
-    check(parts and all(p.isidentifier() for p in parts), "cannot resolve legacy unittest source")
-    base = Path()
-    if "discover" in argv:
-        args = argv[argv.index("discover")+1:]
-        start = args[0] if args and not args[0].startswith("-") else "."
-        top = None
-        for i, arg in enumerate(args):
-            flag, sep, value = arg.partition("=")
-            if flag not in ("-s", "--start-directory", "-t", "--top-level-directory"):
-                continue
-            if not sep:
-                check(i+1 < len(args), "missing unittest discovery path")
-                value = args[i+1]
-            if flag in ("-t", "--top-level-directory"):
-                top = value
-            else:
-                start = value
-        base = Path(top or start)
-    return base.joinpath(*parts).with_suffix(".py")
-
-
-def check_owner(path, module, suite=None):
-    parts = path.parts
-    if len(parts) >= 3 and parts[0] == "tests" and parts[2] in ("unit", "integration"):
-        check(parts[1] == module, f"test source belongs to {parts[1]}, not {module}: {path}")
-        check(not suite or parts[2] == suite, f"expected {suite} test source, found {path}")
-
-
-def test_origin(root, module, record, name, node, cwd, suite=None):
-    """Bind the actual test, not the production file, to its owner and suite."""
-    if record["framework"] == "unittest":
-        value = node["source"] if "source" in node else legacy_source(record["argv"], name)
-        check(value, f"unknown unittest source: {name}")
-    else:
-        value = node.get("file")
-        if not value:
-            # Many JUnit emitters have no file attribute. Never match two different
-            # commands by test name alone in that case.
-            for arg in record["argv"]:
-                check_owner(Path(arg.partition("::")[0].partition("=")[-1]), module, suite)
-            return tuple(record["argv"])
-    path = Path(value)
-    if path.is_absolute():
-        path = path.relative_to(cwd)
-    check_owner(path, module, suite)
-    check(local(root, path).is_file(), f"unresolved test source: {path}")
-    return path.as_posix()
-
-
 def check_targets(root, proofs, normal, *, integration=None):
     """Map each verified fault log to the normal runs of that exact test and source."""
     if not proofs and integration is None:
@@ -215,21 +164,12 @@ def check_targets(root, proofs, normal, *, integration=None):
         check(rec["candidate"] == candidate and rec["role"] == "validator" and rec["phase"] == "normal"
               and rec["status"] == "PASS", "need same-candidate passing validator runs")
         identity = rec["module"], rec["framework"]
-        if rec["framework"] not in ("unittest", "junit"):
-            continue
         suite = None if integration is None else ("integration" if rec["run_id"] in integration else "unit")
-        source = local(root, rec["events"])
-        expected = "events.jsonl" if rec["framework"] == "unittest" else "junit.xml"
-        check(source.name == expected, "normal event source does not match test framework")
-        check(file_sha(source) == rec["events_sha256"], "normal events changed")
-        if rec["framework"] == "unittest":
-            nodes = [item for item in events(source) if "name" in item]
-        else:
-            nodes = list(ET.parse(source).iter("testcase"))
-        check(len(nodes) == len(rec["cases"]), "inconsistent normal events")
-        for case, node in zip(rec["cases"], nodes):
+        if rec["framework"] not in ("unittest", "junit"):
+            case_suites(root, rec, suite)
+            continue
+        for case, origin in zip(rec["cases"], case_origins(root, rec, suite)):
             name = case["name"]
-            origin = test_origin(root, rec["module"], rec, name, node, rec["cwd"], suite)
             if (*identity, name) in required:
                 targets.setdefault((*identity, name, origin), []).append(rec["run_id"])
     for proof in proofs:

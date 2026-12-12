@@ -8,6 +8,21 @@ def check(ok, message="inconsistent or incomplete test events"):
         raise ValueError(message)
 
 
+def verdict(code, cases):
+    statuses = {row["status"] for row in cases}
+    if "ERROR" in statuses:
+        return "ERROR", "test error"
+    if "FAIL" in statuses:
+        return "FAIL", "failed instance"
+    if not cases:
+        return "NOT_RUN", "no test instances"
+    if code:
+        return "ERROR", f"command exited {code}"
+    if "SKIPPED" in statuses:
+        return "SKIPPED", "not all instances passed"
+    return "PASS", ""
+
+
 def case(name, status, **fields):
     check(isinstance(name, str) and name.strip() and status in {"PASS", "FAIL", "SKIPPED", "ERROR"})
     return dict(name=name, status=status, **fields)
@@ -111,8 +126,9 @@ def go(path):
     return [row for row in rows if row["status"] != "PASS" or (row["package"], row["name"]) not in parents]
 
 
-def dart(path, environment):
+def dart(path, environment, *, sources=None):
     names, results, errors = {}, {}, {}
+    suites, owners = {}, {}
     started = finished = False
     for item in events(path, flutter=True):
         kind = item["type"]
@@ -121,10 +137,19 @@ def dart(path, environment):
             check(kind == "start")
             started = True
             environment["runner"] = item.get("runnerVersion")
+        elif kind == "suite" and sources is not None:
+            suite = item.get("suite")
+            check(isinstance(suite, dict) and isinstance(suite.get("id"), int)
+                  and suite["id"] not in suites and isinstance(suite.get("path"), (str, type(None))),
+                  "invalid or duplicate Dart suite")
+            suites[suite["id"]] = suite.get("path")
         elif kind == "testStart":
             test = item["test"]
             check(test["id"] not in names)
             names[test["id"]] = test["name"]
+            if sources is not None:
+                check(isinstance(test.get("suiteID"), (int, type(None))), "invalid Dart suite reference")
+                owners[test["id"]] = test.get("suiteID")
         elif kind == "error":
             errors[item["testID"]] = "FAIL" if item["isFailure"] else "ERROR"
         elif kind == "testDone":
@@ -142,6 +167,10 @@ def dart(path, environment):
             check(kind in ("allSuites", "suite", "debug", "group", "print"))
     check(finished and results.keys() == names.keys() and errors.keys() <= names.keys())
     results.update(errors)  # Late errors may occur even after a hidden successful testDone.
+    if sources is not None:
+        # Keep source paths out of the portable receipt. Reconstruct in the same
+        # order as visible cases, including late errors and hidden successes.
+        sources.extend(suites.get(owners[key]) for key, status in results.items() if status)
     return [case(names[key], status) for key, status in results.items() if status]
 
 

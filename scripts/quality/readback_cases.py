@@ -5,11 +5,87 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+import preflight_cases
 from engineering_cases import SCRIPTS
 
 sys.path.insert(0, str(SCRIPTS))
 import acceptance
 import review_readback
+import run_history
+from snapshot import file_sha, snapshot
+
+
+class SelfTestDates(unittest.TestCase):
+    def setUp(self):
+        self.project = preflight_cases.Preflight()
+        self.project.setUp()
+        self.addCleanup(self.project.doCleanups)
+        self.root = self.project.root
+        self.design = self.project.fixture.module
+        self.docs = {"design-doc/订单/index.md": {"kind": "design-module"}}
+        self.before = self.design.read_text().replace("模块状态: ⏳ 待实现", "模块状态: ✅ 已完成")
+        self.before = self.before.replace("示例 | 边界 | ⏳ 待实现 |", "示例 | 边界 | DATE |")
+        self.assertIn("DATE", self.before)
+        self.before = self.before.replace("⏳ 待实现", "✅ 已完成")
+        self.write("🧪 待测试")
+
+    def write(self, value):
+        self.design.write_text(self.before.replace("DATE", value))
+
+    def state(self, handoff=None):
+        before = snapshot(self.root)
+        history = run_history.collect(self.root)
+        return dict(candidate=before, history=history,
+                    self_test_dates=review_readback.self_test_dates(self.root, handoff or {}, history, before))
+
+    def check(self, state, day, valid=True):
+        self.write(f"✅ 已完成 ({day})")
+        gaps = list(review_readback.pending_status(self.root, self.docs, state))
+        self.assertEqual([gap["case"] for gap in gaps], [] if valid else ["订单-UT-001"], gaps)
+
+    def test_keep_known_date_and_prevent_fabrication_without_receipts(self):
+        missing = self.state()
+        self.check(missing, "自测日期未知")
+        self.check(missing, "2024-02-29", False)
+        known = self.state()
+        self.check(known, "2024-02-29")
+        self.check(known, "2024-03-01", False)
+        self.check(known, "自测日期未知", False)
+
+    def test_legacy_stored_row_can_retain_its_date_without_a_handoff(self):
+        self.write("✅ 已完成 (2024-02-29)")
+        name = next(iter(self.docs))
+        original = review_readback.capture(self.root, name, acceptance.render(self.root, name))[0]
+        state = dict(candidate=snapshot(self.root), documents={name: original})
+        self.check(state, "2024-02-29")
+        self.check(state, "2024-03-01", False)
+
+    def test_case_specific_developer_evidence_and_legacy_handoff(self):
+        command = ["--module", "订单", "--", sys.executable, "-B", "-m", "unittest",
+                   "discover", "-s", "tests/订单/unit"]
+        receipt = self.project.cli("--role", "developer", *command, command="test_run.py")
+        file = self.root / receipt["receipt"]
+        data = json.loads(file.read_text())
+        data.update(started_at="2026-01-01T23:59:59+08:00", ended_at="2026-01-02T00:00:03+08:00")
+        file.write_text(json.dumps(data))
+        self.project.cli("--role", "validator", *command, command="test_run.py")
+        cases = {"订单-UT-001": ["test_order.Order.test_total"]}
+        handoff = dict(verified=True, matched=cases, receipts=[receipt["receipt"]])
+        state = self.state(handoff)
+        self.check(state, "2026-01-02")
+        self.check(state, "2026-01-01", False)
+        self.check(state, "2099-01-01", False)
+        self.check(state, "自测日期未知", False)
+        # Legacy verification.json retained the handoff digest, but no date map.
+        index = self.project.write("build/old.json", json.dumps({
+            "coverage": {"matched": cases}, "receipts": {receipt["receipt"]: file_sha(file)}}))
+        legacy = dict(state, handoff="build/old.json", handoff_sha256=file_sha(index))
+        del legacy["self_test_dates"]
+        self.check(legacy, "2026-01-02")
+        self.check(legacy, "自测日期未知", False)
+        file.write_text(file.read_text()+" ")
+        with self.assertRaisesRegex(ValueError, "receipt changed"):
+            self.check(state, "2026-01-02")
 
 
 class Readback(unittest.TestCase):

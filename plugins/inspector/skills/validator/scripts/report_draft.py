@@ -9,9 +9,9 @@ import re
 import subprocess
 from urllib.parse import quote
 
-from case_refs import citations
-from coverage_map import inventory, match_cases, stated_ids
+from coverage_map import criterion_cases, inventory, match_cases
 from delivery import digest
+from test_origin import case_origins, case_suites
 from read_section import sections as design_sections
 from table_headers import displayed, parse_markdown
 from snapshot import local, project, require_ignored, snapshot, verify_receipt
@@ -135,28 +135,13 @@ def scenario_text(raw):
     return displayed(cells[0]) or TODO
 
 
-def test_file(root, run, tag, name):
-    """Resolve only conventional unittest discovery IDs with an explicit start directory."""
-    argv = run["argv"]
-    folder = Path("tests") / run["module"] / ("unit" if tag == "UT" else "integration")
-    if (run["framework"] != "unittest" or "discover" not in argv or argv.count("-s") != 1
-            or {"-t", "--top-level-directory", "--start-directory"}.intersection(argv)):
-        return TODO
-    start = argv.index("-s") + 1
-    parts = name.split(" ", 1)[0].split(".")[:-2]
-    if (start >= len(argv) or root/argv[start] != root/folder or not parts
-            or not all(part.isidentifier() for part in parts)):
-        return TODO
-    path = folder.joinpath(*parts).with_suffix(".py")
-    return literal(path.as_posix()) if local(root, path).is_file() else TODO
-
-
 def quantity(value, complete):
     return str(value) if complete else f"已知 {value}"
 
 
-def case_source(root, run, tag, name, ids, files):
-    source = test_file(root, run, tag, name)
+def case_source(root, origin, name, ids, files):
+    # A command or dotted JUnit class can identify the suite without naming a file.
+    source = literal(origin) if isinstance(origin, str) and local(root, origin).is_file() else TODO
     supplied = {literal(files[key]) for key in ids if key in files}
     if supplied:
         if len(supplied) != 1 or (source != TODO and source not in supplied):
@@ -213,7 +198,13 @@ def suite(root, tag, runs, links, definitions, common, complete, facts):
         subtotal, rows = Counter(), []
         for run in group:
             subtotal.update(run["counts"])
-            for case in run["cases"]:
+            suite_name = "unit" if tag == "UT" else "integration"
+            if run["framework"] in ("unittest", "junit"):
+                origins = case_origins(root, run, suite_name, allow_unknown=True)
+            else:
+                case_suites(root, run, suite_name)
+                origins = [None] * len(run["cases"])
+            for case, origin in zip(run["cases"], origins):
                 name, outcome = case["name"], case["status"]
                 ids = links.get((tag, module, name), [])
                 identity = "、".join(map(literal, ids)) or "待核用例编号"
@@ -223,7 +214,7 @@ def suite(root, tag, runs, links, definitions, common, complete, facts):
                 types = {definitions[k]["row"].get("类型", facts.get("types", {}).get(k, TODO)) for k in ids}
                 kind = next(iter(types)) if len(types) == 1 and types <= {"正常", "异常", "边界"} else TODO
                 note = literal(run["run_id"]) if len(group) > 1 else "—"
-                source = case_source(root, run, tag, name, ids, facts.get("files", {}))
+                source = case_source(root, origin, name, ids, facts.get("files", {}))
                 diagnostic = facts.get("diagnostics", {}).get((run["run_id"], name), [])
                 if outcome == "FAIL":
                     detail = sections[5][sections[5].index("- 测试文件"):]
@@ -371,21 +362,6 @@ def read_facts(root, facts, groups, definitions):
     return dict(facts, diagnostics=diagnostics)
 
 
-def criterion_cases(method, definitions):
-    """Resolve §10's rendered references without altering the developer's handoff inventory."""
-    result = set()
-    for cell in parse_markdown(method) or ():
-        if cell.type != "inline":
-            continue
-        # A range can span two separate code or link nodes. Ignore IDs in commands and URLs.
-        for prefix, first, other, last, _ in citations(cell, [], 1):
-            if other is None:
-                result.add(prefix + first)
-            else:
-                result.update(stated_ids(f"{prefix}{first} 至 {other}{last}", definitions))
-    return sorted(result)
-
-
 def acceptance_rows(root, criteria, decisions, observed, definitions):
     """Associate explicit decisions with real §10 rows. Neither design status nor a test supplies a verdict."""
     grouped = defaultdict(list)
@@ -430,7 +406,8 @@ def acceptance_rows(root, criteria, decisions, observed, definitions):
             yield [f"[{title}](../{path}#{head['anchor']})", "，".join(evidence) or TODO, result, *gaps]
 
 
-def draft(root, ut, it=(), mapping=None, no_it=False, output=None, facts=None, *, require_pass=False):
+def draft(root, ut, it=(), mapping=None, no_it=False, output=None, facts=None, *,
+          require_pass=False, resolved_matches=None):
     root = project(root)
     candidate = snapshot(root)
     groups, seen, instances = {}, set(), {}
@@ -451,7 +428,6 @@ def draft(root, ut, it=(), mapping=None, no_it=False, output=None, facts=None, *
                 instances[key] = item["status"]
             groups[tag].append(run)
     runs = groups["UT"] + groups["IT"]
-    data = read_mapping(root, mapping, candidate)
     definitions, criteria = inventory(root)
     if no_it:
         if (it or any(k.rsplit("-", 2)[1] == "IT" for k in definitions)
@@ -461,7 +437,9 @@ def draft(root, ut, it=(), mapping=None, no_it=False, output=None, facts=None, *
         del groups["IT"]
     links = defaultdict(list)
     observed = defaultdict(set)
-    matches = match_cases(root, runs, data, definitions=definitions)
+    matches = resolved_matches
+    if matches is None:
+        matches = match_cases(root, runs, read_mapping(root, mapping, candidate), definitions=definitions)
     for key, names in matches.items():
         for name in names:
             target = (key.rsplit("-", 2)[1], definitions[key]["module"], name)

@@ -5,6 +5,7 @@ import re
 
 from change_review import method
 from case_locations import NUMBER, feature_title
+from case_refs import CASE_LITERAL
 from review_context import compact
 from snapshot import file_sha, local, require_ignored
 
@@ -34,7 +35,7 @@ RULES = [(title, re.compile(pattern, re.I), question) for title, pattern, questi
 TAG = re.compile(r"^(R[0-9]+)(?=\s|[:：]|$)")
 
 
-def clauses(doc, headings, owners):
+def clauses(doc, headings, owners, criteria):
     section = ""
     for start, _, *cells in doc["rows"]:
         # Omit link targets, Markdown punctuation and HTML. Retain visible code.
@@ -47,12 +48,64 @@ def clauses(doc, headings, owners):
             # Different rows may describe distinct providers or consumer obligations.
             if cells[0][0] is not None:
                 yield start, text, (f"{section}@{start}",)
+        elif section in ("8.2", "8.4") and start in owners:
+            # Without a reliable local owner, preserve the individual row for manual review.
+            prefix = "8.4/" if section == "8.4" else ""
+            yield start, text, tuple(prefix+k for k in owners[start]) or (f"{section}@{start}",)
         elif section == "8.4":
-            yield start, text, tuple("8.4/"+k for k in owners.get(start, ())) or ("8.4",)
+            yield start, text, ("8.4",)
         elif section.startswith("3."):
             yield start, text, (section,)
+        elif section == "10" and start in criteria:
+            yield start, text, criteria[start] or (f"10@{start}",)
         elif section.split(".")[0] in ("2", "3", "7", "10") or section == "8.2":
-            yield start, text, owners.get(start, ())
+            yield start, text, ()
+
+
+def ownership(groups):
+    """Resolve features and their local candidate cases, independently of group order."""
+    headings, owners, cases, criteria = set(), {}, {}, {}
+    for group in groups:
+        if group["kind"] not in ("章节", "用例归属"):
+            continue
+        for _, line, *values in group["rows"]:
+            fields = dict(group.get("shared", {}))
+            fields.update(zip(group.get("columns", [])[2:], values))
+            if group["kind"] == "章节":
+                headings.add(line)
+                for n, features, refs in fields.get("criteria", ()):
+                    criteria[n] = features
+                    cases[n] = refs
+            else:
+                reverse = [NUMBER.match(s)[1] for s in fields.get("reverse", ()) if feature_title(s)]
+                owners[line] = tuple(dict.fromkeys([*reverse, *fields.get("linked_features", ())]))
+                case = CASE_LITERAL.fullmatch(fields.get("case", ""))
+                if case:
+                    cases[line] = [case[1]+case[2]]
+    by_case = {k: owners[n] for n in owners for k in cases.get(n, ())}
+    for n, features in criteria.items():
+        if not features:
+            criteria[n] = tuple(dict.fromkeys(f for k in cases[n] for f in by_case.get(k, ())))
+    return headings, owners, cases, criteria, by_case
+
+
+def eligible(scope, hits, cases, criteria, by_case):
+    """Constrain explicitly owned rows. A general module-level lead has no inferred owner."""
+    if scope.startswith(("8.2@", "8.4@", "10@")):
+        return sorted({case for n in hits for case in cases.get(n, ())})
+    feature = scope.removeprefix("8.4/")
+    if not feature.startswith("3."):
+        return None
+    candidates = {k for k, features in by_case.items() if feature in features}
+    if scope.startswith("8.4/"):
+        return sorted(k for k in candidates if k.rsplit("-", 2)[1] == "IT")
+    if any(n in cases and n not in criteria for n in hits):
+        return sorted(k for k in candidates if k.rsplit("-", 2)[1] == "UT")
+    if all(n in criteria for n in hits):
+        refs = {k for n in hits for k in cases[n]}
+        if refs:
+            return sorted(k for k in refs if not by_case.get(k) or k in candidates)
+    return sorted(candidates)
 
 
 def plan(inventory, patches):
@@ -60,22 +113,14 @@ def plan(inventory, patches):
                for batch in patches.values() for unit in batch):
         return {}
     risks = {}
-    headings = defaultdict(set)
-    owners = defaultdict(dict)
+    documents = defaultdict(list)
     for group in inventory["groups"]:
-        name = "design-doc/"+group["file"]
-        if group["kind"] == "章节":
-            headings[name].update(row[1] for row in group["rows"])
-        elif group["kind"] == "用例归属":
-            for _, line, *values in group["rows"]:
-                fields = dict(group["shared"])
-                fields.update(zip(group["columns"][2:], values))
-                owners[name][line] = tuple(dict.fromkeys(
-                    NUMBER.match(label)[1] for label in fields.get("reverse", ()) if feature_title(label)))
+        documents["design-doc/"+group["file"]].append(group)
     for name, doc in sorted(inventory["rendered"].items()):
         if not re.fullmatch(r"design-doc/(?!external-service/)[^/]+/index\.md", name):
             continue
-        rows = list(clauses(doc, headings[name], owners[name]))
+        headings, owners, cases, criteria, by_case = ownership(documents[name])
+        rows = list(clauses(doc, headings, owners, criteria))
         for title, pattern, question in RULES:
             groups = defaultdict(list)
             for n, text, scopes in rows:
@@ -87,10 +132,30 @@ def plan(inventory, patches):
             shared = groups.pop("", [])
             # Repeated general wording is supporting context, not another fault.
             for scope, hits in (groups or {"": []}).items():
-                risks[f"R{len(risks)+1}"] = dict(module=Path(name).parent.name, topic=title,
+                risk = dict(module=Path(name).parent.name, topic=title,
                     scope=scope, lines=sorted(set(shared + hits)), check=question,
                     focus=hits[0] if hits else shared[0])
+                allowed = eligible(scope, hits, cases, criteria, by_case)
+                if allowed is not None:
+                    risk["cases"] = allowed
+                risks[f"R{len(risks)+1}"] = risk
     return risks
+
+
+def verify_targets(risks, active, targets, integration, matches):
+    """A detected variant counts only for a feature whose actual test and suite match."""
+    for key, items in active["evidence"].items():
+        allowed = risks[key].get("cases")
+        if allowed is None:
+            continue
+        for item in items:
+            if item["kind"] != "variant":
+                continue
+            suites = {"IT" if run in (integration or ()) else "UT" for run in targets.get(item["log"], ())}
+            if not any(case.rsplit("-", 2)[1] in suites and item["test"] in (matches or {}).get(case, ())
+                       for case in allowed):
+                raise ValueError(f"{key}: test does not match risk scope {risks[key]['scope']}: "
+                                 f"{item['test']}. Check the case mappings or supply independent probe evidence.")
 
 
 def lines(risks):

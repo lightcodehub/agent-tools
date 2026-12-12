@@ -113,6 +113,10 @@ def questions(groups, source):
             fields = dict(zip(group["columns"][2:], values))
             if len(group["rows"]) == 1:
                 fields.update(shared)
+            # §10 rows and their links are already rendered. This derived index
+            # is used by the risk planner and can repeat an entire case inventory.
+            if kind == "章节":
+                fields.pop("criteria", None)
             # Do not drop overrides, binding candidates or destinations.
             if line in source and fields.get("text") == source[line].strip():
                 del fields["text"]

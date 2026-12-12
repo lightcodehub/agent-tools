@@ -8,6 +8,8 @@ ASSETS = ROOT / "plugins/inspector/skills/validator/assets"
 sys.path.insert(0, str(ROOT / "shared/scripts"))
 from report_format import check_report
 from table_headers import parse_markdown
+sys.path.insert(0, str(ASSETS.parent / "scripts"))
+from report_consistency import differences
 
 
 def table(header, *rows):
@@ -96,7 +98,72 @@ def issues(text):
     return check_report(text, parse_markdown(text), ASSETS)
 
 
+class SealedEvidence(unittest.TestCase):
+    def test_run_and_test_facts_cannot_move_or_change(self):
+        original = report(True)
+        for section, before, after in (
+                ("报告信息", "run-1", "run-2"),
+                ("报告信息", "源码版本 | main", "源码版本 | other"),
+                ("报告信息", "12:00:00", "12:00:01"),
+                ("A", "python3 -m unittest", "python3 -m unittest tests.other"),
+                ("A", "UT | 订单 | 0", "UT | 订单 | 9"),
+                ("A", "订单-UT-001", "订单-UT-002"),
+                ("A", "test_order.py\x60 | \x60test_pay", "other.py\x60 | \x60test_pay"),
+                ("A", "test_pay", "test_cancel"),
+                ("B", "IT | 订单 | 0", "UT | 订单 | 0"),
+                ("B", "订单-IT-001", "订单-UT-001"),
+                ("B", "真实调用范围：已核实", "真实调用范围：无"),
+                ("B", "项目内真实协作 | 订单", "项目内真实协作 | 无")):
+            with self.subTest(section=section, before=before):
+                problem, = differences(original, original.replace(before, after, 1))
+                self.assertIn(section, problem["rule"])
+                self.assertEqual(problem["line"], original[:original.index(before)].count("\n")+1)
+
+    def test_manual_results_decisions_and_counters(self):
+        original = (report().replace("无 | — | — | — | — |\n", "手工 | main | 重试 | PASS | 本地 |\n", 1)
+                    .replace("无 | — | — | — | — | —", "F1 | 低 | 支付 | 排版 | 否 | 已复核")
+                    .replace("首验通过", "首验。阻断 0 项。主动核查 8 项，受控故障检出覆盖 8 项。"))
+        for section, before, after in (
+                ("C", "PASS | 本地", "FAIL | 本地"),
+                ("E", "阻断 0", "阻断 1"),
+                ("E", "检出覆盖 8", "检出覆盖 0"),
+                ("E", "支付 | 排版", "退款 | 排版"),
+                ("E", "支付 | 排版", "支付 | 调用失败"),
+                ("E", "已复核", "尚未复核"),
+                ("F", "付款](", "退款]("),
+                ("F", "PASS | 无 | —", "PASS | 未生效 | 开发")):
+            with self.subTest(before=before):
+                problem, = differences(original, original.replace(before, after, 1))
+                self.assertIn(section, problem["rule"])
+
+    def test_formatting_and_narrative_corrections(self):
+        original = report(True)
+        after = (original.replace("已核实", "已核实。", 1)
+                 .replace("技术验收结论：本次为", "技术验收结论：本轮为")
+                 .replace(" | main |\n| 总执行时间", " | 同报告信息 |\n| 总执行时间")
+                 .replace("\x60test_pay\x60", "**test_pay**"))
+        self.assertEqual(differences(original, after), [])
+
+
 class Format(unittest.TestCase):
+    def test_review_cannot_declare_a_current_finding_and_report_none(self):
+        def note(value):
+            return report().replace("公共代码规范：已核实", "公共代码规范："+value)
+
+        for value in ("说明文字超出建议行宽，属非阻断排版问题。", "存在 1 个非阻断的格式问题。",
+                      "本次非阻断问题 1 项。", "发现一处行宽问题。", "历史缺陷已修复，本轮发现一个新问题。",
+                      "本轮发现两项缺陷。", "未发现阻断问题，但有普通问题。", "这是**非阻断问题**，已记录问题。"):
+            with self.subTest(value=value):
+                self.bad(note(value), "发现与问题表矛盾")
+        for value in ("未发现问题。", "本轮无非阻断问题，阻断 0 项。", "不存在排版问题。",
+                      "本轮未发现问题，所有问题场景均已覆盖。", "已避免出现上述问题。",
+                      "若发现问题，请核对调用入口。", "没有发现阻断缺陷。", "可能存在问题，尚未确认。",
+                      "历史上发现 1 项缺陷，已修复。", "旧项已关闭。该处不属于阻断问题。"):
+            with self.subTest(value=value):
+                self.assertEqual(issues(note(value)), [])
+        self.bad(note("本轮未发现问题。").replace("无 | — | — | — | — | —", "F1 | 低 | 键 | 排版 | 否 | 已复核"),
+                 "发现与问题表矛盾")
+
     def bad(self, text, rule):
         findings = issues(text)
         self.assertTrue(any(rule in x["rule"] for x in findings), findings)
@@ -157,6 +224,13 @@ class Format(unittest.TestCase):
         self.bad(ref.replace("本次为 `PASS`", "本次为 FAIL"), "状态不一致")
         self.bad(ref.replace("本次为 `PASS`", "PASS / FAIL"), "状态无效")
         self.bad(ref.replace("PASS | 无 | —", "FAIL | 无 | —"), "验收结果不一致")
+        for value in ("未执行 | PASS | 无 | —", "见明细 | PASS | 重试无效 | —", "见明细 | PASS | 无 | 开发"):
+            self.bad(ref.replace("见明细 | PASS | 无 | —", value), "验收结果不一致")
+        self.assertEqual(issues(ref.replace("见明细", "可选检查未执行，必测均通过")), [])
+        for value in ("最低版本实跑失败。", "最低版本未执行该项检查。", "无证据。", "—"):
+            self.bad(ref.replace("见明细", value), "验收结果不一致")
+        for value in ("若运行失败，请重试。", "历史检查失败，本次已通过。", "验证失败后重试，符合预期。"):
+            self.assertEqual(issues(ref.replace("见明细", value)), [])
         self.bad(ref.replace("PASS | 2 ms", "跳过 | 2 ms"), "用例结果无效")
         self.bad(ref.replace("PASS | 2 ms", "SKIPPED | 2 ms"), "模块状态与实例")
         self.bad(ref.replace("无 | — | — | — | — | —", "发现 | 高 | 键 | 重复 | 是 | 修复"), "阻断项")

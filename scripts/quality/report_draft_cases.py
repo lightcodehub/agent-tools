@@ -83,6 +83,17 @@ class Entry(unittest.TestCase):
         self.assertEqual(before, self.project.fixture.report.read_bytes())
         return result.stdout
 
+    def test_actual_source_cannot_be_replaced_by_a_manual_file(self):
+        args, facts = self.reviewed()
+        args[1] = self.project.cli("--role", "validator", "--module", "订单", "--", sys.executable,
+                                   "-B", "-m", "unittest", "discover", "--start-directory", "tests/订单/unit",
+                                   "-v", command="test_run.py")["receipt"]
+        path = self.project.write("build/facts.json", json.dumps(facts))
+        self.assertIn("tests/订单/unit/test_order.py", self.render(*args, "--facts", path))
+        facts["files"] = {"订单-UT-001": "src/订单/order.py"}
+        path.write_text(json.dumps(facts))
+        self.render(*args, "--facts", path, code=2)
+
     def test_scenario_preserves_operators(self):
         path = self.project.fixture.module
         original = path.read_text()

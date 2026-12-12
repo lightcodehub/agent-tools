@@ -17,7 +17,7 @@ import time
 import uuid
 
 from snapshot import file_sha, local, project, require_ignored, snapshot
-from test_results import parse
+from test_results import parse, verdict
 
 
 # Run under the requested project Python. No sitecustomize, PYTHONPATH or generated files.
@@ -192,21 +192,6 @@ def execute(argv, root, env, stream, timeout, stderr=subprocess.STDOUT):
     elif reason:
         child.kill()
     return child.wait(), reason
-
-
-def verdict(code, cases):
-    statuses = {row["status"] for row in cases}
-    if "ERROR" in statuses:
-        return "ERROR", "test error"
-    if "FAIL" in statuses:
-        return "FAIL", "failed instance"
-    if not cases:
-        return "NOT_RUN", "no test instances"
-    if code:
-        return "ERROR", f"command exited {code}"
-    if "SKIPPED" in statuses:
-        return "SKIPPED", "not all instances passed"
-    return "PASS", ""
 
 
 def now():

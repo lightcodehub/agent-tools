@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from coverage_map import coverage
+from coverage_map import coverage, inventory, stated_ids
 from preflight import inspect_project
 from delivery import digest
 from snapshot import file_sha, local, project, require_ignored, snapshot, verify_receipt
@@ -42,6 +42,15 @@ def summarize(record):
                                         "unmapped_tests")})
 
 
+def legacy_criteria(root, record):
+    """Recreate only the older raw Markdown citation lists, never the old matching rules."""
+    definitions = inventory(root)[0]
+    criteria = {key: dict(row, cases=stated_ids(row["method"], definitions))
+                for key, row in record["coverage"]["criteria"].items()}
+    manual = [key for key, row in criteria.items() if not row["cases"]]
+    return dict(record, coverage=dict(record["coverage"], criteria=criteria, manual=manual))
+
+
 def run(args):
     root = project(args.root)
     if args.verify:
@@ -55,7 +64,7 @@ def run(args):
         if old.pop("index_sha256", None) != digest(old):
             raise ValueError("handoff content changed")
         record = bundle(root, old["request"], list(old["receipts"]), old["mapping"], old["files"])
-        if old != record:
+        if old != record and old != legacy_criteria(root, record):
             raise ValueError("handoff changed or stale; recover from current inputs")
         return dict(verified=True, **summarize(record)), 0
     if not args.request or not args.receipt:

@@ -8,9 +8,55 @@ from table_headers import displayed, links_in, parse_markdown, scan
 
 STATUS = re.compile(r"(?<![A-Za-z_])(PASS|FAIL|INCOMPLETE|不适用)(?![A-Za-z_])")
 RESULTS = {"PASS", "FAIL", "SKIPPED", "NOT_IMPLEMENTED", "NOT_RUN"}
+FINDING_CONFLICT = "报告审查发现与问题表矛盾"
 STAMP = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})[ T](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?!\d)")
 ZONE = re.compile(r"(?<![A-Za-z])(?:[A-Z]{2,5}(?![A-Za-z])|[A-Za-z]+/[A-Za-z_]+|Z(?![A-Za-z])"
                   r"|[+-](?:[01]\d|2[0-3]):?[0-5]\d(?!\d)|北京时间|中国标准时间)")
+
+
+# Check explicit claims about the current review, not incidental words like “所有问题”.
+# Reasoning about the implementation and its risks remains the reviewer's job.
+NUMBER = r"(?:[1-9]\d*|[一二两三四五六七八九十]+)"
+QUANTITY = rf"(?:{NUMBER}(?:项|个|处|条))"
+KIND = r"(?:非阻断性?|阻断性?|严重|一般|普通|轻微)"
+PROBLEM = r"(?:排版|格式|代码|测试|文档|风格|行宽|接口)?(?:问题|缺陷|偏差|隐患)"
+FINDING = re.compile(
+    rf"(?:发现|查出|确认|存在|检出|(?<![所现既原持占])有|共|保留|记录|属于?|判为|记为|列为)"
+    rf"了?{QUANTITY}?(?:新的?|新增)?{KIND}?的?{PROBLEM}"
+    rf"|{QUANTITY}{KIND}(?:问题|缺陷|发现)|{KIND}{PROBLEM}(?:共计|共|为|[:：])?{QUANTITY}"
+)
+QUALIFIED = re.compile(
+    r"未(?:发现|见|检出|确认|复现)|不存在|没有|无(?:任何|新增|已知|其他)?(?:非阻断|阻断|严重|一般|普通)?(?:问题|缺陷|发现|偏差|项)"
+    r"|(?:不|未)(?:属于?|构成|算作|视为)|(?:^|[^0-9])(?:0|零)(?:项|个|处|条)|可能|疑似|待核实|尚不确定"
+)
+HISTORY = re.compile(r"历史|范围外|上轮|此前|已(?:经)?(?:解决|修复|关闭|消除)")
+NO_FINDINGS = re.compile(r"^(?:本次|本轮)(?:审查|核查|复核|验收)?(?:未发现|无|没有)(?:任何)?(?:问题|发现|缺陷|偏差)$")
+VERSION_REFERENCE = re.compile(r"(?:同|见|参见)报告信息(?:中的?)?源码版本[。.]?|同报告信息[。.]?")
+
+
+def review_clauses(text):
+    for sentence in re.split(r"[。！？!?；;\n]|但是?", text):
+        if re.search(r"若|假设|例如|举例|一旦|如果|是否", sentence):
+            continue
+        for part in re.split(r"[，,]", sentence):
+            clause = re.sub(r"\s+", "", part)
+            if not HISTORY.search(clause):
+                yield clause
+
+
+def declares_finding(text):
+    return any(FINDING.search(c) and not QUALIFIED.search(c) for c in review_clauses(text))
+
+
+def missing_proof(text):
+    """Only block explicit gaps in the evidence for the current acceptance item."""
+    if text.strip() in {"无", "—", "待核"}:
+        return True
+    return any(re.search(r"(?:未执行|未运行|未验证|无法验证|未通过)(?:(?:该项?|本项?|这项|相关|必要)?"
+                         r"(?:检查|验证|测试|用例|回归|验收))?\.?$|(?:实跑|执行|运行|检查|验证|测试|验收)失败\.?$"
+                         r"|(?:无|缺少|缺乏)(?:必要|可用|验证|执行)?证据\.?$", c)
+               and not re.search(r"不适用|非必需|无需|无须|仅供参考|未执行项为零|可选", c)
+               for c in review_clauses(text))
 
 
 def dated(value):
@@ -222,7 +268,7 @@ class Report:
                 metadata = {r[0]: (n, r[1]) for n, r in info}
                 if "源码版本" in metadata and self.version:
                     n, version = metadata["源码版本"]
-                    if (version != self.version and not re.fullmatch(r"(?:同|见|参见)报告信息(?:中的?)?源码版本[。.]?|同报告信息[。.]?", version)):
+                    if (version != self.version and not VERSION_REFERENCE.fullmatch(version)):
                         self.issue(n, "报告源码版本不一致", "各测试分节应与报告信息使用相同版本或明确引用主表源码版本")
                 self.status(metadata, kind+"状态", state)
                 self.metadata(metadata, "测试日期", state)
@@ -321,7 +367,16 @@ class Report:
             rows, = self.tables(section, model.tables, (0,) if model is d else ())
             first = section.tables[0]["line"] if section.tables else None
             if model is e:
-                self.items(section, labels(model), before=first)
+                review = self.items(section, labels(model), before=first)
+                if rows and rows[0][1][0] != "无":
+                    for field_name, (line, value, _) in review.items():
+                        if any(NO_FINDINGS.fullmatch(c) for c in review_clauses(value)):
+                            self.issue(line, FINDING_CONFLICT, f"E 节“{field_name}”声明无发现，但问题表已有记录")
+                elif len(rows) == 1:
+                    for field_name, (line, value, _) in review.items():
+                        if declares_finding(value):
+                            self.issue(line, FINDING_CONFLICT,
+                                       f"E 节“{field_name}”声明存在问题，问题表却为无。核实后补录 findings 或更正表述")
                 for line, row in rows:
                     if row[0] == "无":
                         if len(rows) != 1 or any(v != "—" for v in row[1:]):
@@ -333,6 +388,8 @@ class Report:
             if model is f:
                 self.status(self.items(section, labels(model), after=first), "技术验收结论", decision)
                 for line, row in rows:
+                    if row[2] == "PASS" and (row[3:] != ["无", "—"] or missing_proof(row[1])):
+                        self.issue(line, "报告验收结果不一致", "PASS 项须有验证证据，未满足项填无，责任归属填 —")
                     if row[2] not in ("PASS", "FAIL", "INCOMPLETE"):
                         self.issue(line, "报告验收结果无效", row[2])
                     elif (row[2] == "FAIL" and decision != "FAIL") or (decision == "PASS" and row[2] != "PASS"):

@@ -41,8 +41,8 @@ class Order(unittest.TestCase):
         path.write_text(content, encoding="utf-8")
         return path
 
-    def cli(self, *args, command="preflight.py", code=0):
-        proc = subprocess.run(["sh", SCRIPTS/"run", "--no-install", command, "--root", self.root, *args],
+    def cli(self, *args, command="preflight.py", code=0, scripts=SCRIPTS):
+        proc = subprocess.run(["sh", scripts/"run", "--no-install", command, "--root", self.root, *args],
                               cwd=self.root.parent, env=self.env, capture_output=True, text=True, timeout=30)
         self.assertNotIn("Traceback", proc.stderr)
         result = json.loads(proc.stdout) if proc.stdout.strip() else {}
@@ -121,6 +121,10 @@ class Order(unittest.TestCase):
         self.assertEqual(result["candidate"], run["candidate"])
         self.assertEqual(result["receipts"][0]["run_id"], run["run_id"])
         self.assertNotIn("verdict", result)
+        for skill in ("designer/skills/architect", "engineer/skills/developer", "inspector/skills/validator"):
+            with self.subTest(skill=skill):
+                scripts = SCRIPTS.parents[1] / "plugins" / skill / "scripts"
+                self.assertEqual(self.cli("--receipt", receipt, scripts=scripts)["receipts"], result["receipts"])
         self.cli("--receipt", receipt, "--receipt", receipt, code=1)
         self.write("src/订单/order.py", "total = 2\n")
         stale = self.cli("--receipt", receipt, code=1)

@@ -1,22 +1,97 @@
 """Compare freshly parsed, source-bound Markdown with a previously displayed session."""
 from collections import defaultdict
+from datetime import datetime
+import json
 from pathlib import Path
 import re
 
+from case_refs import CASE_LITERAL
+from coverage_map import inventory, match_cases
 from review_context import compact, merged_prefix, rendered
 from review_snapshot import digest
-from snapshot import local
+from snapshot import file_sha, local, verify_receipt
 from table_headers import parse_markdown, scan
 from design_header import header_fields
 
 
-def pending_status(root, documents):
+UNKNOWN = "自测日期未知"
+COMPLETION = re.compile(r"✅ 已完成 \((\d{4}-\d{2}-\d{2})\)")
+
+
+def self_test_dates(root, index, history, candidate):
+    """Bind each case to its own developer date, separately from the validator clock."""
+    from test_origin import case_suites
+    definitions, _ = inventory(root)
+    declared = {key: found[1] for key, item in definitions.items()
+                if (found := COMPLETION.fullmatch(item["row"].get("状态", "")))}
+    selected = set(index["receipts"]) if index.get("verified") else None
+    runs, evidence, completions = [], {}, defaultdict(list)
+    for item in history.values():
+        if (not item.get("verified") or item["role"] != "developer" or item["phase"] != "normal"
+                or item["candidate"] != candidate or item["status"] != "PASS"
+                or selected is not None and item["path"] not in selected):
+            continue
+        path = local(root, item["path"])
+        run = verify_receipt(root, path, candidate=candidate)
+        if file_sha(path) != item["sha256"]:
+            raise ValueError("developer receipt changed during date check")
+        ended = datetime.fromisoformat(run["ended_at"].replace("Z", "+00:00"))
+        for case, suite in zip(run["cases"], case_suites(root, run)):
+            completions[run["module"], suite, case["name"]].append(ended)
+        runs.append(run)
+        evidence[item["path"]] = item["sha256"]
+    matches = index["matched"] if selected is not None else match_cases(root, runs, {}, definitions=definitions)
+    observed = {}
+    for key, names in matches.items():
+        module = definitions[key]["module"]
+        suite = key.rsplit("-", 2)[1]
+        times = [completions[module, suite, name] or completions[module, None, name] for name in names]
+        if times and all(times):
+            # Several parameter instances may be split between runs. Keep the
+            # timezone carried by the last actual completion, not the host date.
+            prior = declared.get(key)
+            if prior and all(any(t.date().isoformat() == prior for t in group) for group in times):
+                observed[key] = prior
+            else:
+                observed[key] = max(max(group) for group in times).date().isoformat()
+    return dict(declared=declared, observed=observed, receipts=evidence)
+
+
+def bound_dates(root, state):
+    """Recheck actual evidence; never infer a pre-review date from the edited report."""
+    if not state:
+        return None
+    index = {}
+    if state.get("handoff_sha256"):
+        path = local(root, state["handoff"])
+        data = path.read_bytes()
+        if digest(data) != state["handoff_sha256"]:
+            raise ValueError("handoff changed during date check")
+        handoff = json.loads(data)
+        index = dict(verified=True, matched=handoff["coverage"]["matched"], receipts=list(handoff["receipts"]))
+    dates = state.get("self_test_dates")
+    if dates is None:
+        # Previous sessions stored the original handoff and receipt fingerprints.
+        dates = self_test_dates(root, index, state.get("history", {}), state["candidate"])
+        return dates["observed"]
+    for name, expected in dates["receipts"].items():
+        path = local(root, name)
+        if file_sha(path) != expected:
+            raise ValueError("developer receipt changed during date check")
+        verify_receipt(root, path, candidate=state["candidate"])
+    return {**dates["declared"], **dates["observed"]}
+
+
+def pending_status(root, documents, state=None):
     """A whole-worktree PASS must be reflected even in modules omitted from --also."""
+    dates = bound_dates(root, state)
     for name, doc in documents.items():
         if doc["kind"] != "design-module":
             continue
         text = local(root, name).read_text(encoding="utf-8")
         tokens = parse_markdown(text)
+        original = (state or {}).get("documents", {}).get(name, {}).get("lines", [])
+        current = None
         for n, label, value, _ in header_fields(tokens):
             if label == "模块状态" and value != "✅ 已完成":
                 yield dict(file=name, line=n, field=label, status=value)
@@ -30,6 +105,21 @@ def pending_status(root, documents):
                 value = row[cols.index("状态")]
                 if not value.startswith("✅ 已完成"):
                     yield dict(file=name, line=n, field=cols[0], status=value)
+                elif dates is not None and "用例编号" in cols:
+                    case = CASE_LITERAL.fullmatch(row[cols.index("用例编号")].strip("` "))
+                    if case:
+                        key = case[1] + case[2]
+                        # Older sessions retained original line digests, not
+                        # explicit dates. Preserve an unchanged dated row only.
+                        if key not in dates and "self_test_dates" not in state and n <= len(original):
+                            if current is None:
+                                from acceptance import render
+                                current = capture(root, name, render(root, name))[0]["lines"]
+                            if original[n-1] == current[n-1]:
+                                continue
+                        expected = "✅ 已完成 (" + dates.get(key, UNKNOWN) + ")"
+                        if value != expected:
+                            yield dict(file=name, line=n, field="自测日期", case=key, status=value, expected=expected)
 
 
 def capture(root, name, doc):

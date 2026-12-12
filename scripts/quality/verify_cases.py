@@ -110,6 +110,53 @@ class Verify(unittest.TestCase):
         (self.root/self.prior).write_text("{}")
         self.cli(*args, code=2)
 
+    def test_final_rows_must_match_the_sealed_review_in_both_readback_modes(self):
+        self.source.write_text("total = 1  # 订单金额" + "说明"*40 + "\n# 金额单位为元\n")
+        design = self.project.fixture.module
+        text = design.read_text()
+        row = next(line for line in text.splitlines() if line.startswith("| 示例 | [示例](#create)示例 |"))
+        design.write_text(text.replace(row, row+"\n"+row.replace("| 示例 |", "| 金额单位 |", 1)))
+        first, count = self.start()
+        pages = first + "".join(self.cli("read", self.session, str(i)) for i in range(2, count+1))
+        negative = json.loads(self.cli("negative", *COMMAND, data=[FAULT]))
+        normal = json.loads(self.cli("test", *COMMAND))
+        submit = [*self.finish, "--readback", "--negative", negative["receipt"], "--ut", normal["receipt"]]
+        body = self.submission(pages)
+        body["report"]["history"] = [[1, "先前验证", "应通过，仅核实历史"]]
+        body["report"]["criteria"]["订单"].append(["PASS", "源码确认金额单位"])
+        body["report"]["fields"]["公共代码规范"] = "订单模块第一行注释过长，属非阻断排版问题。"
+        self.assertIn("问题表", self.cli(*submit, data=body, code=2))
+        self.assertFalse((self.folder/"closed.json").exists())
+        body["findings"] = [[FAULT[1], 1, "低", False, "检查源码注释", "行宽超标", "首行超过 80 字符", "开发者折行"]]
+        preview = self.cli(*submit, data=body)
+        self.update_status()
+        draft = (self.folder/"report-draft.md").read_text()
+        edited = draft.replace("先前验证", "历史自测").replace("源码确认金额单位", "已核实金额单位为元。")
+        # Removing the E row must also fail without a prose cue to the omitted finding.
+        edited = edited.replace("属非阻断排版问题", "建议折行")
+        lines = edited.splitlines()
+        c = next(l for l in lines if l.startswith("| 本轮负向 |"))
+        e = next(l for l in lines if l.startswith("| [integration.1]("))
+        f = next(l for l in lines if l.startswith("| [`金额单位`]("))
+        for opts in ([], ["--since", preview.split()[-1]]):
+            args = ["check", self.session, *opts]
+            self.report.write_text(edited)
+            self.cli(*args)
+            for original, changed in (
+                (c, ""), (c, c+"\n"+c),
+                (e, "| 无 | — | — | — | — | — |"), (e, e.replace("低", "中")),
+                (e, e.replace("行宽超标", "运行失败")), (e, e.replace("检查源码注释", "运行程序")),
+                (e, e.replace("#L1", "#L2")), (e, e.replace("integration.1", "integration.2")),
+                (f, ""), (f, f.replace("金额单位", "订单数量", 1)),
+                (f, next(l for l in lines if l.startswith("| [`示例`]("))),
+                (f, f.replace("订单-UT-001", "订单-UT-002")),
+            ):
+                with self.subTest(since=bool(opts), original=original[:12], changed=changed[:60]):
+                    self.assertNotEqual(original, changed)
+                    self.report.write_text(edited.replace(original, changed))
+                    issues = json.loads(self.cli(*args, code=1).splitlines()[0])["issues"]
+                    self.assertTrue(any(i.get("line") and i.get("rule") and i.get("detail") for i in issues))
+
     def test_active_checks_require_separate_evidence_and_recheck_probe(self):
         design = self.root/"design-doc/订单/index.md"
         design.write_text(design.read_text().replace("[示例](#create)示例",

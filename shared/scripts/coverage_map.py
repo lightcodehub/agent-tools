@@ -3,8 +3,8 @@ from collections import defaultdict
 from pathlib import Path
 import re
 
-from case_refs import CASE_ID, CASE_LITERAL, CASE_RANGE
-from table_headers import scan
+from case_refs import CASE_ID, CASE_LITERAL, CASE_RANGE, citations
+from table_headers import parse_markdown, scan
 from snapshot import local
 
 
@@ -16,6 +16,21 @@ def stated_ids(text, ids):
             found.update(k for k in ids if k.startswith(a) and k[len(a):].isdigit()
                          and len(k[len(a):]) <= 15 and int(start) <= int(k[len(a):]) <= int(end))
     return sorted(found)
+
+
+def criterion_cases(method, definitions):
+    """Resolve §10's rendered references consistently for every role."""
+    result = set()
+    for cell in parse_markdown(method) or ():
+        if cell.type != "inline":
+            continue
+        # A range can span two separate code or link nodes. Ignore IDs in commands and URLs.
+        for prefix, first, other, last, _ in citations(cell, [], 1):
+            if other is None:
+                result.add(prefix + first)
+            else:
+                result.update(stated_ids(f"{prefix}{first} 至 {other}{last}", definitions))
+    return sorted(result)
 
 
 def inventory(root):
@@ -39,18 +54,29 @@ def inventory(root):
                 if {"对应需求", "验收条件", "验证方法"} <= row.keys():
                     criteria[where] = dict(request=row["对应需求"], method=row["验证方法"])
     for entry in criteria.values():
-        entry["cases"] = stated_ids(entry["method"], definitions)
+        entry["cases"] = criterion_cases(entry["method"], definitions)
     return definitions, criteria
 
 
-def match_cases(root, receipts, mapping, *, definitions=None):
+def instance_scopes(root, receipts):
+    from test_origin import case_suites
+    scopes = defaultdict(set)
+    for record in receipts:
+        for item, suite in zip(record["cases"], case_suites(root, record)):
+            scopes[record["module"], item["name"]].add(suite)
+    return scopes
+
+
+def match_cases(root, receipts, mapping, *, definitions=None, scopes=None):
     """Exact IDs, unambiguous test names stated in the design, or a reviewed explicit map."""
     if definitions is None:
         definitions = inventory(root)[0]
-    names = defaultdict(set)
-    for receipt in receipts:
-        for item in receipt["cases"]:
-            names[receipt["module"]].add(item["name"])
+    if scopes is None:
+        scopes = instance_scopes(root, receipts)
+
+    def observed(case, name):
+        tags = scopes.get((definitions[case]["module"], name), set())
+        return case.rsplit("-", 2)[1] in tags or tags == {None}
     matches = {k: set() for k in definitions}
     hints = defaultdict(set)
     for case, info in definitions.items():
@@ -58,24 +84,24 @@ def match_cases(root, receipts, mapping, *, definitions=None):
         scenario = row.get("测试场景", row.get("场景与输入", ""))
         for hint in re.findall(r"`([^`]+)`", scenario):
             hints[info["module"], hint].add(case)
-    for module, tests in names.items():
-        for test in tests:
-            explicit = {m[0] for m in CASE_ID.finditer(test) if m[0] in definitions}
-            if explicit:
-                for case in explicit:
-                    if definitions[case]["module"] == module:
-                        matches[case].add(test)
-                continue
-            base = re.split(r" (?:\(|\[)|\[|/", test, maxsplit=1)[0]
-            options = set(hints.get((module, test), ()))
-            for hint in (base, base.split(".")[-1]):
-                if hint.startswith(("test", "Test")):
-                    options.update(hints.get((module, hint), ()))
-            if len(options) == 1:
-                matches[options.pop()].add(test)
+    for module, test in scopes:
+        explicit = {m[0] for m in CASE_ID.finditer(test) if m[0] in definitions}
+        if explicit:
+            for case in explicit:
+                if definitions[case]["module"] == module and observed(case, test):
+                    matches[case].add(test)
+            continue
+        base = re.split(r" (?:\(|\[)|\[|/", test, maxsplit=1)[0]
+        options = set(hints.get((module, test), ()))
+        for hint in (base, base.split(".")[-1]):
+            if hint.startswith(("test", "Test")):
+                options.update(hints.get((module, hint), ()))
+        options = {k for k in options if observed(k, test)}
+        if len(options) == 1:
+            matches[options.pop()].add(test)
     for key, tests in mapping.get("cases", {}).items():
         if (key not in definitions or not isinstance(tests, list) or not tests
-                or not all(isinstance(t, str) and t in names[definitions[key]["module"]] for t in tests)):
+                or not all(isinstance(t, str) and observed(key, t) for t in tests)):
             raise ValueError(f"unknown case or instance in map: {key}")
         matches[key] = set(tests)
     return {key: sorted(values) for key, values in matches.items() if values}
@@ -83,7 +109,20 @@ def match_cases(root, receipts, mapping, *, definitions=None):
 
 def coverage(root, receipts, request, mapping):
     defs, criteria = inventory(root)
-    matches = match_cases(root, receipts, mapping, definitions=defs)
+    scopes = instance_scopes(root, receipts)
+    matches = match_cases(root, receipts, mapping, definitions=defs, scopes=scopes)
+    linked_suites = defaultdict(set)
+    for case, names in matches.items():
+        for name in names:
+            linked_suites[defs[case]["module"], name].add(case.rsplit("-", 2)[1])
+    unmapped = []
+    for (module, name), suites in scopes.items():
+        known = linked_suites[module, name]
+        if suites == {None} and len(known) > 1:
+            raise ValueError(f"cannot resolve unit and integration tests for {module}: {name}")
+        for suite in suites:
+            if suite not in known and not (suite is None and known and suites == {None}):
+                unmapped.append(name)
     lines = {str(n): s.strip() for n, s in enumerate(request.splitlines(), 1) if s.strip()}
     if not lines or set(mapping.get("requests", {}))-lines.keys():
         raise ValueError("need a request and valid nonblank source line numbers")
@@ -98,8 +137,7 @@ def coverage(root, receipts, request, mapping):
                 missing_criteria=sorted(set(criteria)-{r for refs in linked.values() for r in refs}),
                 manual=[r for r,c in criteria.items() if not c["cases"]],
                 missing_cases=sorted(set(defs)-set(matches)),
-                unmapped_tests=sorted({t["name"] for rec in receipts for t in rec["cases"]}
-                                      -{t for tests in matches.values() for t in tests}))
+                unmapped_tests=sorted(unmapped))
 
 
 # These are review prompts. Absence of a lexical cue does not prove a missing test.
@@ -134,7 +172,7 @@ def leads(doc, text):
         start = head["line"]
         end = next((h["line"] for h in heads[i+1:] if h["level"] <= 3), len(lines)+1)
         cut = next((h["line"] for h in heads[i+1:] if h["line"] < end and h["title"] == "验证关联"), end)
-        ids = stated_ids("\n".join(lines[cut-1:end-1]), examples)
+        ids = criterion_cases("\n".join(lines[cut-1:end-1]), examples)
         for topic, signal, cue, question in RISKS:
             hits = [n for n in range(start, cut) if re.search(signal, lines[n-1])]
             if hits:

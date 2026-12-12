@@ -7,7 +7,7 @@ Output goes to stdout. Only --cache-dir opts into writing parsed inputs.
 """
 import argparse
 from bisect import bisect_right
-from collections import Counter
+from collections import Counter, defaultdict
 import hashlib
 import json
 from pathlib import Path
@@ -17,7 +17,9 @@ from urllib.parse import unquote
 
 sys.dont_write_bytecode = True
 from binding_review import binding_items
-from table_headers import split_link
+from case_locations import NUMBER, feature_title
+from case_refs import CASE_LITERAL
+from table_headers import cells, split_link
 
 
 # Restrictive language makes it valuable to check both directions of a condition.
@@ -76,6 +78,50 @@ def snapshot_contents(docroot, inventory):
     return contents
 
 
+def feature_links(filename, doc):
+    """Resolve local scenario and group links using the inventory's verified anchors."""
+    chapter = feature = None
+    owners = {}
+    for heading in doc["headings"]:
+        title, level = heading["title"], heading["level"]
+        if level <= 2:
+            number = NUMBER.match(title)
+            chapter = number[1] if level == 2 and number else None
+        if level <= 3:
+            local = level == 3 and chapter == "3" and feature_title(title)
+            feature = NUMBER.match(title)[1] if local else None
+        if feature:
+            # An API signature or a rule subsection belongs to its enclosing feature.
+            owners[heading["line"]] = feature
+    targets = {}
+    for link in doc["locators"]:
+        matches = link.get("headings") or []
+        if link.get("target") == filename and len(matches) == 1 and matches[0][0] in owners:
+            targets[link["href"]] = owners[matches[0][0]]
+    return targets
+
+
+def criterion_links(doc, lines, targets):
+    """Preserve §10 row ownership without introducing new review items or copying prose."""
+    from coverage_map import criterion_cases
+    local = {m[1]+m[2] for case in doc.get("case_rows", [])
+             if (m := CASE_LITERAL.fullmatch(case["case"]))}
+    linked = defaultdict(list)
+    for link in doc["locators"]:
+        if link["href"] in targets:
+            linked[link["line"]].append(targets[link["href"]])
+    result = []
+    for table in doc["tables"]:
+        if not {"对应需求", "验收条件", "验证方法"} <= set(table["fields"]):
+            continue
+        col = table["fields"].index("验证方法")
+        for n in table["rows"]:
+            row = cells(lines[n-1])
+            cited = criterion_cases(row[col], local) if col < len(row) else []
+            result.append([n, list(dict.fromkeys(linked[n])), [k for k in cited if k in local]])
+    return result
+
+
 def worklist(docs, contents):
     result = []
     for filename, doc in docs.items():
@@ -92,8 +138,14 @@ def worklist(docs, contents):
         for finding in doc["object_findings"]:
             result.append(dict(file=filename, line=finding["line"], kind="格式·" + finding["rule"],
                                text=finding["detail"], cues=["逐项核实成稿格式"]))
+        targets = feature_links(filename, doc) if doc["template"] == "design-module.md" else {}
         for case in doc.get("case_rows", []):
-            result.append(dict(file=filename, kind="用例归属", cues=[], **case))
+            item = dict(file=filename, kind="用例归属", cues=[], **case)
+            reverse = {NUMBER.match(label)[1] for label in case["reverse"] if feature_title(label)}
+            linked = [targets[href] for href in case["targets"] if href in targets and targets[href] not in reverse]
+            if linked:
+                item["linked_features"] = list(dict.fromkeys(linked))
+            result.append(item)
         heads = doc["headings"]
         repeated = {n for rows in doc["shared_entries"].values() for n, _ in rows}
         # One row can carry several targets: retain all cells and destinations.
@@ -107,7 +159,10 @@ def worklist(docs, contents):
                 cues = []
                 if doc["template"] == "design-index.md" and re.match(r"^5\.2(?:[.、]\s*|\s+)", h["title"]):
                     cues.append("分别核实用例数据清理与排错产物范围、保留期限或结束条件、清理责任，追到实际约定")
-                result.append(dict(file=filename, line=h["line"], kind="章节", section=h["title"], cues=cues))
+                item = dict(file=filename, line=h["line"], kind="章节", section=h["title"], cues=cues)
+                if doc["template"] == "design-module.md" and h["level"] == 2 and re.match(r"^10[.、\s]", h["title"]):
+                    item["criteria"] = criterion_links(doc, lines, targets)
+                result.append(item)
         positions = [h["line"] for h in heads]
         for n, original in enumerate(lines, 1):
             line = doc["prose_overrides"].get(str(n), original)

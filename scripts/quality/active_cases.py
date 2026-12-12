@@ -7,10 +7,13 @@ from tempfile import TemporaryDirectory
 import unittest
 
 import negative_cases
+import document_gate_cases
 
 sys.path.insert(0, str(negative_cases.TOOLS))
 import acceptance
 import active_checks as active
+import document_gate
+from contract_review import feature_links
 from snapshot import file_sha, verify_receipt
 from table_headers import scan
 
@@ -150,6 +153,127 @@ class Plan(unittest.TestCase):
                        rows=[[2, 2, ["3.1、预订"]], [3, 3, ["3.2. 撤销"]]])]
         risks = active.plan(dict(rendered={name: doc}, groups=groups), {"b1": [{"path": "orders.py"}]})
         self.assertEqual([(r["scope"], r["lines"]) for r in risks.values()], [("3.1", [2]), ("3.2", [3])])
+
+    def two_features(self):
+        fixture = document_gate_cases.Gate()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.write(it=True)
+        root = fixture.project
+        subprocess.run(["git", "init", "-q", root], check=True)
+        (root/"orders.py").write_text("def create(total): return total\ndef refund(total): return -total\n")
+        module = fixture.module.read_text()
+        start, end = module.index('<a id="create">'), module.index("## 7.")
+        feature = module[start:end].replace("`订单-UT-001`", "[单元组](#create-UT)、[集成组](#create-IT)")
+        index = """### 功能索引
+
+| 功能 | API 定义 |
+| --- | --- |
+| [创建](#create) | [创建入口](#create-api) |
+| [退款](#refund) | [退款入口](#refund-api) |
+
+"""
+        def refund(text):
+            return text.replace("创建", "退款").replace("create", "refund").replace("3.1", "3.2").replace("-001", "-002")
+
+        module = module[:start] + index + feature + refund(feature) + module[end:]
+        # The unit case points to a child API signature. The integration case
+        # inherits its target only from its group heading.
+        for kind, scene, row, heading in (
+            ("UT", "测试场景", "[创建](#create-api) | 正数 | 最多重试一次 | 边界", "创建单元组"),
+            ("IT", "场景与输入", "上游不可用 | 最多重试一次", "[创建集成组](#create)"),
+        ):
+            start = module.index("| 用例编号 | "+scene)
+            end = module.index("\n", module.index(f"| `订单-{kind}-001`", start))
+            header = module[start:module.index(f"| `订单-{kind}-001`", start)]
+            group = (f'<a id="create-{kind}"></a>\n\n#### {heading}\n\n' + header +
+                     f'| `订单-{kind}-001` | {row} | ⏳ 待实现 |\n\n')
+            module = module[:start] + group + refund(group) + module[end:]
+        linked = module
+        for number, name in (("001", "create"), ("002", "refund")):
+            module = module.replace(f"[单元组](#{name}-UT)、[集成组](#{name}-IT)",
+                                    f"`订单-UT-{number}`、`订单-IT-{number}`")
+        return fixture, module, linked
+
+    def retry_plan(self, fixture, text):
+        fixture.module.write_text(text)
+        checked = document_gate.inspect_project(fixture.project)
+        self.assertTrue(checked["format_ok"], checked["issues"])
+        plan = active.plan(acceptance.inspect(fixture.project), {"b1": [dict(path="orders.py")]})
+        return [r for r in plan.values() if r["topic"] == "失败恢复"]
+
+    def test_template_case_groups_and_ids_give_identical_unit_and_integration_scopes(self):
+        fixture, module, linked = self.two_features()
+        plans = [self.retry_plan(fixture, text) for text in (module, linked)]
+        self.assertEqual(plans[0], plans[1])
+        self.assertEqual({r["scope"]: r["cases"] for r in plans[1]},
+                         {"3.1": ["订单-UT-001"], "3.2": ["订单-UT-002"],
+                          "8.4/3.1": ["订单-IT-001"], "8.4/3.2": ["订单-IT-002"]})
+
+    def test_criteria_alone_keep_features_and_cited_suites_separate(self):
+        fixture, _, linked = self.two_features()
+        text = linked.replace("最多重试一次", "返回结果").replace(
+            "| 示例 | [示例](#create)示例 | 示例 | ⏳ 待实现 |",
+            "| 创建 | [创建](#create)失败最多重试一次 | `订单-UT-001`、`订单-IT-001` | ⏳ 待实现 |\n"
+            "| 退款 | [退款](#refund)失败最多重试一次 | `订单-IT-002` | ⏳ 待实现 |")
+        plan = self.retry_plan(fixture, text)
+        self.assertEqual([(r["scope"], r["cases"]) for r in plan],
+                         [("3.1", ["订单-IT-001", "订单-UT-001"]), ("3.2", ["订单-IT-002"])])
+        self.assertFalse(set(plan[0]["lines"]) & set(plan[1]["lines"]))
+
+    def test_criterion_without_a_feature_link_uses_local_range_or_its_own_line(self):
+        fixture, _, linked = self.two_features()
+        text = linked.replace("最多重试一次", "返回结果").replace(
+            "| 示例 | [示例](#create)示例 | 示例 | ⏳ 待实现 |",
+            "| 两入口 | 失败最多重试一次 | `订单-UT-001` 至 `订单-UT-002` | ⏳ 待实现 |\n"
+            "| 其他 | 失败最多重试一次 | 人工复核 | ⏳ 待实现 |")
+        fixture.module.write_text(text)
+        # Surface independent review leads even before missing links are repaired.
+        plan = active.plan(acceptance.inspect(fixture.project), {"b1": [dict(path="orders.py")]})
+        risks = {r["scope"]: r["cases"] for r in plan.values() if r["topic"] == "失败恢复"}
+        row = next(n for n, line in enumerate(text.splitlines(), 1) if "人工复核" in line)
+        self.assertEqual(risks, {"3.1": ["订单-UT-001"], "3.2": ["订单-UT-002"], f"10@{row}": []})
+
+    def test_variants_require_their_own_feature_and_matching_suite(self):
+        risks = {"R1": dict(scope="8.4/3.1", cases=["订单-IT-001"]),
+                 "R2": dict(scope="8.4/3.2", cases=["订单-IT-002"])}
+        matches = {"订单-IT-001": ["create[1]", "create[2]"], "订单-IT-002": ["refund"],
+                   "订单-UT-002": ["refund"], "计价-IT-002": ["quote"]}
+        actual = {"first": {"it"}, "second": {"it"}}
+
+        def check(first, second, targets=actual):
+            proof = {"R1": [dict(kind="variant", test=first, log="first")],
+                     "R2": [dict(kind="variant", test=second, log="second")]}
+            active.verify_targets(risks, dict(evidence=proof), targets, {"it"}, matches)
+
+        for name in ("create[1]", "create[2]"):
+            check(name, "refund")
+        for first, second in (("create[1]", "create[2]"), ("refund", "create[1]"), ("create[2]", "quote")):
+            with self.subTest(first=first, second=second), self.assertRaisesRegex(ValueError, "mappings"):
+                check(first, second)
+        with self.assertRaisesRegex(ValueError, "R2"):
+            check("create[1]", "refund", {"first": {"it"}, "second": {"ut"}})
+        risks["R1"]["cases"] = []
+        active.verify_targets(risks, {"evidence": {"R1": [{"kind": "probe"}]}}, {}, set(), {})
+        del risks["R1"]["cases"]  # A pre-upgrade session has no feature mappings.
+        check("legacy", "refund")
+
+    def test_ambiguous_and_nonlocal_links_cannot_claim_an_entry(self):
+        name = "orders/index.md"
+        doc = dict(headings=[dict(line=2, level=2, title="3. 功能行为与接口"),
+                             dict(line=3, level=3, title="3.1 创建")],
+                   locators=[dict(href="#a", target=name, headings=[[3, "创建"], [7, "取消"]]),
+                             dict(href="../other/index.md#a", target="other/index.md", headings=[[3, "创建"]]),
+                             dict(href="#missing", target=name, headings=[])])
+        self.assertEqual(feature_links(name, doc), {})
+        rendered = dict(rows=[[10, 10, [None, "8.4 项目内集成验证"]],
+                              [11, 11, [1, "失败后重试"]], [12, 12, [1, "失败后重试"]],
+                              [13, 13, [1, "失败后重试"]]])
+        groups = [dict(kind="章节", file=name, rows=[[1, 10]]),
+                  dict(kind="用例归属", file=name, shared={}, columns=["n", "line", "reverse", "linked_features"],
+                       rows=[[2, 11, [], []], [3, 12, [], []], [4, 13, ["3.1 创建"], ["3.2"]]])]
+        result = active.plan(dict(rendered={"design-doc/"+name: rendered}, groups=groups), {"b": [{"path": "a.py"}]})
+        self.assertCountEqual([r["scope"] for r in result.values()], ["8.4@11", "8.4@12", "8.4/3.1", "8.4/3.2"])
 
     def test_unrelated_links_do_not_create_promises_and_negations_remain_questions(self):
         template = """# 模块：{module}
