@@ -13,6 +13,15 @@ COMMAND = ["--module", "订单", "--", sys.executable, "-B", "-m", "unittest",
 FAULT = ["错误总数", "src/订单/order.py", "total = 1", "total = 2", "test_order.Order.test_total", "2 != 1"]
 
 
+def implemented(text):
+    """The developer has completed §9 before handing off to a read-only reviewer."""
+    before, rest = text.split("## 9. ", 1)
+    steps, after = rest.split("## 10. ", 1)
+    before = before.replace("实施时间: —", "实施时间: 2026-12-01")
+    steps = steps.replace("⏳ 待实现", "✅ 已完成 (2026-12-01)")
+    return before + "## 9. " + steps + "## 10. " + after
+
+
 class Verify(unittest.TestCase):
     def setUp(self):
         fixture = samples.Draft()
@@ -24,6 +33,9 @@ class Verify(unittest.TestCase):
         self.source = self.project.write(FAULT[1], "total = 1  # 订单金额\n")
         # This creates a real, passing validator receipt *before* start on the same candidate.
         args, self.facts = fixture.reviewed()
+        module = self.project.fixture.module
+        module.write_text(implemented(module.read_text()))
+        self.facts["fields"]["状态回写"] = "按本次结果回写模块及用例状态，保留实施记录"
         self.before = self.report.read_bytes()
         self.prior = args[1]
         self.mapping = args[-1]
@@ -104,7 +116,7 @@ class Verify(unittest.TestCase):
         self.assertIn("evidence changed", self.cli(*args, code=2))
         receipt.write_bytes(saved)
         original = design.read_text()
-        design.write_text(original.replace("实施时间: —", "实施时间: 2026-12-02"))
+        design.write_text(original.replace("实施时间: 2026-12-01", "实施时间: 2026-12-02"))
         self.assertIn("implementation date", self.cli(*args, code=2))
         design.write_text(original)
         (self.root/self.prior).write_text("{}")
@@ -115,7 +127,8 @@ class Verify(unittest.TestCase):
         design = self.project.fixture.module
         text = design.read_text()
         row = next(line for line in text.splitlines() if line.startswith("| 示例 | [示例](#create)示例 |"))
-        design.write_text(text.replace(row, row+"\n"+row.replace("| 示例 |", "| 金额单位 |", 1)))
+        manual = row.replace("| 示例 |", "| 金额单位 |", 1).replace("`订单-UT-001`", "人工核对源码单位")
+        design.write_text(text.replace(row, row+"\n"+manual))
         first, count = self.start()
         pages = first + "".join(self.cli("read", self.session, str(i)) for i in range(2, count+1))
         negative = json.loads(self.cli("negative", *COMMAND, data=[FAULT]))
@@ -123,21 +136,28 @@ class Verify(unittest.TestCase):
         submit = [*self.finish, "--readback", "--negative", negative["receipt"], "--ut", normal["receipt"]]
         body = self.submission(pages)
         body["report"]["history"] = [[1, "先前验证", "应通过，仅核实历史"]]
-        body["report"]["criteria"]["订单"].append(["PASS", "源码确认金额单位"])
+        body["report"]["criteria"]["订单"].append(["PASS", "源码第 2 行已核实金额单位为元"])
         body["report"]["fields"]["公共代码规范"] = "订单模块第一行注释过长，属非阻断排版问题。"
         self.assertIn("问题表", self.cli(*submit, data=body, code=2))
         self.assertFalse((self.folder/"closed.json").exists())
         body["findings"] = [[FAULT[1], 1, "低", False, "检查源码注释", "行宽超标", "首行超过 80 字符", "开发者折行"]]
+        observation = body["report"]["criteria"]["订单"][-1]
+        saved = observation[1]
+        observation[1] = "FAIL"
+        self.assertIn("验收结果不一致", self.cli(*submit, data=body, code=2))
+        self.assertFalse((self.folder/"closed.json").exists())
+        observation[1] = saved
         preview = self.cli(*submit, data=body)
         self.update_status()
         draft = (self.folder/"report-draft.md").read_text()
-        edited = draft.replace("先前验证", "历史自测").replace("源码确认金额单位", "已核实金额单位为元。")
+        edited = draft.replace("先前验证", "历史自测").replace("已核实金额单位为元", "已核实金额单位为元。")
         # Removing the E row must also fail without a prose cue to the omitted finding.
         edited = edited.replace("属非阻断排版问题", "建议折行")
         lines = edited.splitlines()
         c = next(l for l in lines if l.startswith("| 本轮负向 |"))
         e = next(l for l in lines if l.startswith("| [integration.1]("))
         f = next(l for l in lines if l.startswith("| [`金额单位`]("))
+        auto = next(l for l in lines if l.startswith("| [`示例`]("))
         for opts in ([], ["--since", preview.split()[-1]]):
             args = ["check", self.session, *opts]
             self.report.write_text(edited)
@@ -148,8 +168,8 @@ class Verify(unittest.TestCase):
                 (e, e.replace("行宽超标", "运行失败")), (e, e.replace("检查源码注释", "运行程序")),
                 (e, e.replace("#L1", "#L2")), (e, e.replace("integration.1", "integration.2")),
                 (f, ""), (f, f.replace("金额单位", "订单数量", 1)),
-                (f, next(l for l in lines if l.startswith("| [`示例`]("))),
-                (f, f.replace("订单-UT-001", "订单-UT-002")),
+                (f, f.replace("金额单位为元", "金额单位为分")),
+                (f, auto), (auto, auto.replace("订单-UT-001", "订单-UT-002")),
             ):
                 with self.subTest(since=bool(opts), original=original[:12], changed=changed[:60]):
                     self.assertNotEqual(original, changed)
@@ -223,6 +243,15 @@ class Verify(unittest.TestCase):
         self.assertIn("read page 2", self.cli(*args, data=partial, code=2))
         pages = first + "".join(self.cli("read", self.session, str(i)) for i in range(2, count+1))
         body = self.submission(pages)
+        path = self.root/normal["receipt"]
+        raw = path.read_bytes()
+        rec = json.loads(raw)
+        for change, problem in ((dict(command="python -m unittest other"), "command differs"),
+                                (dict(environment=dict(rec["environment"], python="0.0.0")), "observed python")):
+            path.write_text(json.dumps(dict(rec, **change)))
+            self.assertIn(problem, self.cli(*args, data=body, code=2))
+            self.assertFalse((self.folder/"closed.json").exists())
+        path.write_bytes(raw)
         for omission in (dict(decisions=[]), dict(units=[]), dict(report=dict(self.facts, complete=[]))):
             self.cli(*args, data=dict(body, **omission), code=2)
             self.assertFalse((self.folder/"result.json").exists())
@@ -255,6 +284,27 @@ class Verify(unittest.TestCase):
         path = self.folder/"design-decisions.json"
         path.write_text("{}", encoding="utf-8")
         self.assertIn("evidence changed", self.cli("check", self.session, code=2))
+
+    def test_incomplete_implementation_is_visible_and_cannot_seal_pass(self):
+        design = self.project.fixture.module
+        text = design.read_text().replace("✅ 已完成 (2026-12-01)", "🔄 待迭代")
+        self.assertIn("🔄 待迭代", text)
+        design.write_text(text)
+        first, count = self.start()
+        pages = first + "".join(self.cli("read", self.session, str(i)) for i in range(2, count+1))
+        self.assertIn("§9 未完成，交 developer", pages)
+        normal = json.loads(self.cli("test", *COMMAND))
+        args = [*self.finish, "--ut", normal["receipt"], "--no-negative", "仅核实步骤"]
+        body = self.submission(pages)
+        self.assertIn("§9 未完成", self.cli(*args, data=body, code=2))
+        self.assertFalse((self.folder/"closed.json").exists())
+        self.assertFalse((self.folder/"report-draft.md").exists())
+        self.assertEqual(design.read_text(), text)
+        body["report"]["fields"]["技术验收"] = "INCOMPLETE"
+        body["report"]["criteria"]["订单"] = [["INCOMPLETE", "实施步骤未完成", "尚待迭代", "developer"]]
+        self.cli(*args, data=body, code=1)
+        self.assertTrue((self.folder/"closed.json").is_file())
+        self.assertIn("| 技术验收 | INCOMPLETE |", (self.folder/"report-draft.md").read_text())
 
     def test_prior_run_and_missing_counterproof_do_not_approve(self):
         first, count = self.start()

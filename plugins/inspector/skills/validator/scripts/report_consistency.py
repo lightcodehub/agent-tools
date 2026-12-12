@@ -11,11 +11,15 @@ from table_headers import displayed, links_in, parse_markdown
 OUTCOME = re.compile(r"\s+([A-Z_]+(?:、[A-Z_]+)*)(?![A-Za-z_])")
 LOG = re.compile(r"build/tests/runs/[^/\s]+/artifacts/variant-\d+/test\.log(?![\w./-])")
 HEADERS = {"报告信息": "执行信息", "A": "单元测试", "B": "集成测试", "C": "历史或负向验证",
-           "E": "问题", "F": "验收项"}
-# Free narrative may be polished after approval. Run facts and the independent
-# decisions below must still match the immutable, receipt-derived projection.
-RUN_FIELDS = {"项目名称", "设计文档", "执行时间与环境", "执行者", "项目根目录", "本轮 run-id",
-              "测试命令与耗时", "源码版本", "单元状态", "集成状态", "技术验收", "产物位置"}
+           "D": "资源与限制", "E": "问题", "F": "验收项"}
+# Older submissions explicitly allowed edits to the execution context and D notes.
+LEGACY_RUN_FIELDS = {"项目名称", "设计文档", "执行时间与环境", "执行者", "项目根目录", "本轮 run-id",
+                     "测试命令与耗时", "源码版本", "单元状态", "集成状态", "技术验收", "产物位置"}
+
+
+def statement(text):
+    """Compare rendered claims, allowing sentence punctuation but preserving numbers, units and paths."""
+    return text.rstrip("。.").translate(str.maketrans({"；": "。", "，": ","}))
 
 
 def row_identity(section, cells, *, legacy=False):
@@ -28,10 +32,16 @@ def row_identity(section, cells, *, legacy=False):
         return (values[0], links[0], values[1], values[2].rstrip("。."), impact,
                 values[4], values[5].rstrip("。."))
     if section == "F":
-        # All criteria in a module share the same §10 anchor.
-        results = tuple((case[0], status[1]) for case in CASE_ID.finditer(values[1])
-                        if (status := OUTCOME.match(values[1], case.end())))
-        return values[0], links[0], values[2:], results
+        if legacy:
+            results = tuple((case[0], status[1]) for case in CASE_ID.finditer(values[1])
+                            if (status := OUTCOME.match(values[1], case.end())))
+            if results:
+                return values[0], links[0], values[2:], results
+        # A criterion may be entirely manual. Its observation and evidence links
+        # are part of the decision, even when there is no automated result pair.
+        return values[0], statement(values[1]), values[2:], links
+    if section == "D" or (section == "报告信息" and values[0] not in LEGACY_RUN_FIELDS):
+        return values[0], statement(values[1]), links
     if section == "C" and values[0] == "本轮负向":
         visible = tuple(LOG.findall(values[4]))
         destinations = tuple(unquote(href).removeprefix("../") for _, href in links[4])
@@ -77,10 +87,12 @@ def inventory(text, *, legacy=False):
                 identity = row_identity(section, cells, legacy=legacy)
                 if section == "报告信息":
                     label = displayed(cells[0])
-                    if label not in RUN_FIELDS:
+                    if legacy and label not in LEGACY_RUN_FIELDS:
                         continue
                     if label == "源码版本":
                         version = identity
+                elif section == "D" and legacy:
+                    continue
                 elif section in ("A", "B") and displayed(cells[0]) == "源码版本":
                     if VERSION_REFERENCE.fullmatch(displayed(cells[1])):
                         identity = version
@@ -91,6 +103,11 @@ def inventory(text, *, legacy=False):
             elif section in ("A", "B") and part.title.startswith(f"{section}.3."):
                 # Includes the executed file, module, actual IT call and mock boundary.
                 rows.append((line, (part.title, shown, links)))
+            elif section == "F" or section in ("A", "B") and part.title.startswith(f"{section}.6 "):
+                # Status labels alone cannot identify contradictory counts,
+                # skipped cases, scope or the actual basis of the approval.
+                claim = re.sub(r"^技术验收结论[:：]\s*(?:本次|本轮)(?:为|是)?\s*", "技术验收结论：", shown)
+                rows.append((line, (part.title, statement(claim), links)))
         for child in part.children:
             collect(section, child, rows)
 

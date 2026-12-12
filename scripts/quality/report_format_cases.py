@@ -144,6 +144,35 @@ class SealedEvidence(unittest.TestCase):
                  .replace("\x60test_pay\x60", "**test_pay**"))
         self.assertEqual(differences(original, after), [])
 
+    def test_scope_conclusions_and_limitations_stay_bound_to_review(self):
+        original = report(True)
+        for section, old, new in (
+                ("报告信息", "本次实施范围 | 全项目", "本次实施范围 | 仅文档"),
+                ("报告信息", "验证执行上下文 | 独立会话", "验证执行上下文 | 未独立执行"),
+                ("报告信息", "数据位置 | 内存", "数据位置 | /tmp/project"),
+                ("A", "本次单元验证结论：已核实", "本次单元验证结论：0 个通过，1 个失败"),
+                ("A", "跳过用例：已核实", "跳过用例：订单-UT-001"),
+                ("B", "本次集成验证结论：已核实", "本次集成验证结论：未执行"),
+                ("D", "Git 忽略与索引 | 已核对", "Git 忽略与索引 | 已跟踪原始记录"),
+                ("D", "验证限制 | 无", "验证限制 | 订单模块未执行"),
+                ("F", "结论依据：已核实", "结论依据：全部失败"),
+                ("F", "状态回写：已核实", "状态回写：未回写")):
+            with self.subTest(old=old):
+                problem, = differences(original, original.replace(old, new, 1))
+                self.assertIn(section, problem["rule"])
+                self.assertEqual(problem["line"], original[:original.index(old)].count("\n")+1)
+
+    def test_manual_proof_and_links_cannot_be_substituted(self):
+        for prefix in ("", "`订单-UT-001` PASS，"):
+            with self.subTest(prefix=prefix):
+                evidence = prefix+"检查[实现](../order.py#L1)，金额单位为元。"
+                original = report().replace("见明细", evidence)
+                for before, after in (("单位为元", "单位为分"), ("#L1", "#L2"), (evidence, prefix+"无。")):
+                    problem, = differences(original, original.replace(before, after))
+                    self.assertIn("F", problem["rule"])
+                polished = evidence.replace("金额单位为元。", "金额单位为**元**")
+                self.assertEqual(differences(original, original.replace(evidence, polished)), [])
+
 
 class Format(unittest.TestCase):
     def test_review_cannot_declare_a_current_finding_and_report_none(self):
@@ -234,6 +263,17 @@ class Format(unittest.TestCase):
         self.bad(ref.replace("PASS | 2 ms", "跳过 | 2 ms"), "用例结果无效")
         self.bad(ref.replace("PASS | 2 ms", "SKIPPED | 2 ms"), "模块状态与实例")
         self.bad(ref.replace("无 | — | — | — | — | —", "发现 | 高 | 键 | 重复 | 是 | 修复"), "阻断项")
+
+    def test_missing_evidence_is_not_a_prohibited_business_action(self):
+        for value in ("FAIL", "无。", "未检查，无法确认。", "本轮未执行检查。", "未核对。",
+                      "**FAIL**", "[无。](../source.py)", "INCOMPLETE", "尚未确认，验收未通过。"):
+            with self.subTest(value=value):
+                self.bad(report().replace("见明细", value), "验收结果不一致")
+        for value in ("已核实源码第 1 行仅声明常量，确认扣款操作未执行。",
+                      "通过测试，确认扣款未执行。", "断言验证退款被拒绝，回调未运行。",
+                      "检查后确认，错误输入没有触发扣款。"):
+            with self.subTest(value=value):
+                self.assertEqual(issues(report().replace("见明细", value)), [])
 
     def test_incomplete_and_no_modules(self):
         ref = report().replace("PASS", "INCOMPLETE").replace("用例盘点 | 完整", "用例盘点 | 不完整，收集受阻")

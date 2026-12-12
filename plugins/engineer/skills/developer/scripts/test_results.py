@@ -1,11 +1,84 @@
 """Read only structured events from a single test process. Never infer results from prose."""
 import json
+from pathlib import Path
+import re
+import shlex
 import xml.etree.ElementTree as ET
 
 
 def check(ok, message="inconsistent or incomplete test events"):
     if not ok:
         raise ValueError(message)
+
+
+def invocation(argv, artifacts, data, junit, *, observer="<unittest observer>"):
+    """Derive the runner and argument vector without executing a command."""
+    name = Path(argv[0]).stem if argv[0].endswith(".exe") else Path(argv[0]).name
+    idx = 1
+    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", name):
+        while idx < len(argv) and re.fullmatch(r"-[BEIsSu]+", argv[idx]):
+            idx += 1
+        # -B disables writes, but stale timestamp-based bytecode can still be read.
+        # -I and -E also ignore the environment override used for pytest entry points.
+        if any("E" in arg or "I" in arg for arg in argv[1:idx]):
+            flags = ["-B", "-X", "pycache_prefix=" + str(artifacts / "pycache")]
+            argv = [*argv[:idx], *flags, *argv[idx:]]
+            idx += len(flags)
+        if argv[idx:idx+2] == ["-m", "unittest"]:
+            return "unittest", [*argv[:idx], "-c", observer, *argv[idx+2:]], artifacts / "events.jsonl"
+        if argv[idx:idx+2] == ["-m", "pytest"]:
+            name, idx = "pytest", idx + 2
+    if name in ("pytest", "py.test"):
+        if any(arg.partition("=")[0] in ("--junitxml", "--junit-xml", "--basetemp") for arg in argv[idx:]):
+            raise ValueError("omit pytest --junitxml and --basetemp, this runner sets both")
+        flags = ["--junitxml=" + str(junit), "--basetemp=" + str(data / "pytest"),
+                 "-o", "cache_dir=" + str(artifacts / "cache")]
+        return "junit", [*argv[:idx], *flags, *argv[idx:]], junit
+    if name == "go" and argv[1:2] == ["test"] and "-json" in argv[2:]:
+        return "go", argv, artifacts / "go.log"
+    if name == "flutter" and argv[1:2] == ["--no-version-check"]:
+        idx += 1
+    if name in ("dart", "flutter") and argv[idx:idx+1] == ["test"]:
+        return "dart", argv, artifacts / "dart.log"
+    if any("{junit}" in arg for arg in argv[1:]):
+        return "junit", [argv[0], *(arg.replace("{junit}", str(junit)) for arg in argv[1:])], junit
+    return "unknown", argv, artifacts / "unknown.log"
+
+
+def check_invocation(record, artifacts):
+    """Use the original workspace path to compare expanded flags in a portable receipt."""
+    argv = record.get("argv")
+    check(isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)
+          and argv[0] and record.get("command") == shlex.join(argv), "command differs from argv")
+    module = record.get("module")
+    cwd = record.get("cwd")
+    check(isinstance(module, str) and re.fullmatch(r"\w+(?:[.-]\w+)*", module)
+          and isinstance(cwd, str) and cwd and record.get("project_root") == cwd,
+          "invalid module or unrelated working directory")
+    # Never open the original path. The checkout may have been moved.
+    folder = Path(cwd) / artifacts
+    kind, actual, _ = invocation(argv, folder, folder.parent/"data"/module, folder/"junit.xml")
+    check(record.get("framework") == kind and record.get("executed_argv", argv) == actual,
+          "framework or executed arguments differ from command")
+    log = record.get("log")
+    check(log == (artifacts/(kind+".log")).as_posix() or
+          (kind == "junit" and log == (artifacts/"junit.xml").as_posix()), "unexpected log source")
+    check(isinstance(record.get("environment"), dict), "missing test environment")
+
+
+def check_observations(record, path):
+    observed = {}
+    check(parse(record["framework"], path, observed) == record["cases"],
+          "test receipt differs from observed events")
+    if record["framework"] == "unittest":
+        check(isinstance(observed["python"], str) and re.fullmatch(r"\d+\.\d+\.\d+[\w.+-]*", observed["python"]),
+              "invalid observed Python version")
+    for key in ("python", "executable", "runner"):
+        check(record["environment"].get(key) == observed.get(key),
+              f"test environment differs from observed {key}")
+    check(type(record.get("exit_code")) is int and
+          record.get("status") == verdict(record["exit_code"], record["cases"])[0],
+          "receipt verdict differs from actual test status")
 
 
 def verdict(code, cases):

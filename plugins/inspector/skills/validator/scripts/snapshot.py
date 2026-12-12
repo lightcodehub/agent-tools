@@ -86,7 +86,13 @@ def snapshot(root):
 
 
 def verify_receipt(root, path, *, role="developer", candidate=None, require_pass=True):
-    """Verify a successful, normal attempt. Never accept a stale, partial or negative trial."""
+    """Only a normal attempt can be used as current delivery evidence."""
+    return verify_run(root, path, role=role, candidate=candidate, phase="normal", require_pass=require_pass)
+
+
+def verify_run(root, path, *, role, candidate, phase, require_pass):
+    """Apply the same event, command and environment checks to current and historical receipts."""
+    from test_results import check_invocation, check_observations
     root = project(root)
     path = local(root, path)
     require_ignored(root, path)
@@ -95,14 +101,17 @@ def verify_receipt(root, path, *, role="developer", candidate=None, require_pass
         raise ValueError("unknown test receipt")
     run_id = path.parent.parent.name
     if (path != root/"build/tests/runs"/run_id/"artifacts/receipt.json"
-            or item.get("run_id") != run_id or item.get("role") != role or item.get("phase") != "normal"):
-        raise ValueError("need a normal test receipt from this role")
+            or item.get("run_id") != run_id or item.get("role") != role or item.get("phase") != phase):
+        raise ValueError(f"need a {phase} test receipt from this role")
     if item.get("candidate") != (candidate or snapshot(root)):
         raise ValueError("candidate changed, rerun tests")
     cases = item.get("cases")
-    if (not isinstance(cases, list) or not item.get("argv") or not item.get("module")
-            or any(not isinstance(case, dict) or not case.get("name") or not isinstance(case.get("status"), str)
-                   for case in cases) or item.get("counts") != dict(Counter(r["status"] for r in cases))):
+    check_invocation(item, path.parent.relative_to(root))
+    if (not isinstance(cases, list)
+            or any(not isinstance(case, dict) or not isinstance(case.get("name"), str)
+                   or not case["name"] or not isinstance(case.get("status"), str) for case in cases)
+            or item.get("counts") != dict(Counter(r["status"] for r in cases))
+            or any(type(n) is not int for n in item["counts"].values())):
         raise ValueError("missing or inconsistent instance results")
     if require_pass or item.get("status") == "PASS":
         if (item.get("status") != "PASS" or type(item.get("exit_code")) is not int or item["exit_code"] != 0
@@ -122,7 +131,6 @@ def verify_receipt(root, path, *, role="developer", candidate=None, require_pass
         raise ValueError("missing or changed test log")
     require_ignored(root, log)
     if cases or "events" in item:
-        from test_results import parse, verdict
         if not isinstance(item.get("events"), str):
             raise ValueError("missing observed test events")
         events = local(root, item["events"])
@@ -131,14 +139,11 @@ def verify_receipt(root, path, *, role="developer", candidate=None, require_pass
             raise ValueError("missing or stale test events")
         require_ignored(root, events)
         expected_files = {"unittest": "events.jsonl", "junit": "junit.xml", "go": "go.log", "dart": "dart.log"}
-        if events.name != expected_files.get(item.get("framework")):
+        if (events.name != expected_files.get(item.get("framework"))
+                or item["events"] != events.relative_to(root).as_posix()):
             raise ValueError("unexpected event source")
         if cases:
-            if parse(item["framework"], events, {}) != cases:
-                raise ValueError("test receipt differs from observed events")
-            status, _ = verdict(item["exit_code"], cases)
-            if item.get("status") != status:
-                raise ValueError("receipt verdict differs from actual test status")
+            check_observations(item, events)
     if not cases and item.get("status") not in {"UNKNOWN", "ERROR", "NOT_RUN"}:
         raise ValueError("no evidence for claimed test status")
     return item

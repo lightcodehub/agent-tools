@@ -265,14 +265,14 @@ def check_tests(root, names, scope, design, issues, review, require_tests):
 
 def check_receipts(root, paths, candidate, issues):
     from snapshot import verify_receipt
-    from test_origin import case_suites
-    valid, seen = [], set()
+    from test_origin import index_instances
+    valid, seen, selected = [], set(), {}
     for path in paths:
         try:
             item = verify_receipt(root, path, candidate=candidate)
-            case_suites(root, item)
             if item["run_id"] in seen:
                 raise ValueError("重复引用同次执行")
+            index_instances(root, item, selected)
             seen.add(item["run_id"])
             valid.append(dict(path=str(path), run_id=item["run_id"], module=item["module"], counts=item["counts"]))
         except (OSError, ValueError) as exc:

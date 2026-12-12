@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from datetime import date
 import re
 
+from rendered_prose import rendered_tables
 from table_headers import displayed, links_in, parse_markdown, scan
 
 
@@ -48,14 +49,25 @@ def declares_finding(text):
     return any(FINDING.search(c) and not QUALIFIED.search(c) for c in review_clauses(text))
 
 
+NO_PROOF = re.compile(r"无|[—–-]+|暂无|待核|待定|未提供|不适用|PASS|FAIL|INCOMPLETE|SKIPPED|NOT_RUN|N/?A", re.I)
+CHECK = r"(?:检查|核实|核对|验证|测试|用例|回归|验收|实跑|命令|探针)"
+NOT_CHECKED = r"(?:未执行|未运行|未验证|未检查|未核实|未核对|无法验证|无法确认|未通过)"
+PROOF_GAP = re.compile(
+    # An operation that did not run (e.g. a prohibited charge) can be the expected observation.
+    # Require a missing check, not a bare suffix on an arbitrary business action.
+    rf"(?:^|本项|本轮|此次|本次|该项|{CHECK}|版本[0-9A-Za-z_.-]*)[尚仍暂]?{NOT_CHECKED}$"
+    rf"|{NOT_CHECKED}(?:该项?|本项?|这项|相关|必要)?{CHECK}$"
+    rf"|(?:实跑|执行|运行|检查|验证|测试|验收)失败$|(?:无|缺少|缺乏)(?:必要|可用|验证|执行)?证据$"
+)
+
+
 def missing_proof(text):
-    """Only block explicit gaps in the evidence for the current acceptance item."""
-    if text.strip() in {"无", "—", "待核"}:
+    """Check rendered evidence independently of the declared verdict."""
+    value = text.strip().rstrip("。.!！?？").rstrip()
+    if not value or NO_PROOF.fullmatch(value):
         return True
-    return any(re.search(r"(?:未执行|未运行|未验证|无法验证|未通过)(?:(?:该项?|本项?|这项|相关|必要)?"
-                         r"(?:检查|验证|测试|用例|回归|验收))?\.?$|(?:实跑|执行|运行|检查|验证|测试|验收)失败\.?$"
-                         r"|(?:无|缺少|缺乏)(?:必要|可用|验证|执行)?证据\.?$", c)
-               and not re.search(r"不适用|非必需|无需|无须|仅供参考|未执行项为零|可选", c)
+    return any(PROOF_GAP.search(c.rstrip("."))
+               and not re.search(r"不适用|非必需|无需|无须|仅供参考|可选", c)
                for c in review_clauses(text))
 
 
@@ -387,8 +399,10 @@ class Report:
                         self.issue(line, "阻断项与技术验收不符", "存在确认阻断时技术验收应为 FAIL")
             if model is f:
                 self.status(self.items(section, labels(model), after=first), "技术验收结论", decision)
-                for line, row in rows:
-                    if row[2] == "PASS" and (row[3:] != ["无", "—"] or missing_proof(row[1])):
+                # Read the same visible values as the final evidence comparison, including link labels.
+                cells = next((t["rows"][1:] for t in rendered_tables(tokens) if t["line"] == first), [])
+                for (line, row), rendered in zip(rows, cells):
+                    if row[2] == "PASS" and (row[3:] != ["无", "—"] or missing_proof(displayed(rendered[1]))):
                         self.issue(line, "报告验收结果不一致", "PASS 项须有验证证据，未满足项填无，责任归属填 —")
                     if row[2] not in ("PASS", "FAIL", "INCOMPLETE"):
                         self.issue(line, "报告验收结果无效", row[2])

@@ -1,5 +1,6 @@
 """Past run summaries must stay scoped, verified and separate from normal acceptance."""
 import json
+import shlex
 import sys
 import unittest
 
@@ -7,7 +8,7 @@ import engineering_cases
 
 sys.path.insert(0, str(engineering_cases.SCRIPTS))
 import run_history
-from snapshot import verify_receipt
+from snapshot import snapshot, verify_receipt
 
 
 class History(unittest.TestCase):
@@ -92,6 +93,33 @@ class History(unittest.TestCase):
         path.rename(path.with_suffix(".old"))
         path.symlink_to(path.with_suffix(".old"))
         self.assertEqual([r["verified"] for r in run_history.collect(self.root).values()], [False, False])
+
+    def test_current_and_historical_receipts_share_invocation_and_event_checks(self):
+        path = self.receipt()
+        record = json.loads(path.read_text())
+        argv = record["argv"][:-1]
+        for change in (dict(command="invented"), dict(argv=argv, command=shlex.join(argv)),
+                       dict(executed_argv=record["executed_argv"][:-1]), dict(cwd="/other"),
+                       dict(environment=dict(record["environment"], python="9.9.9")),
+                       dict(environment=dict(record["environment"], executable="other"))):
+            with self.subTest(change=change):
+                path.write_text(json.dumps(dict(record, **change)))
+                with self.assertRaises(ValueError):
+                    verify_receipt(self.root, path)
+                self.assertFalse(run_history.collect(self.root)["1"]["verified"])
+        path.write_text(json.dumps(record))
+        self.assertEqual(verify_receipt(self.root, path), record)
+        self.assertTrue(run_history.collect(self.root)["1"]["verified"])
+
+    def test_bad_prior_source_is_unavailable_without_poisoning_a_corrected_run(self):
+        bad = self.project.cli("--role", "developer", "--module", "计价", "--", sys.executable, "-B",
+                               "-m", "unittest", "discover", "-s", "tests/订单/unit", command="test_run.py")
+        good = self.receipt()
+        history = run_history.collect(self.root, candidate=snapshot(self.root))
+        self.assertEqual(run_history.collect(self.root), history)
+        available = {r["run_id"]:r["verified"] for r in history.values()}
+        self.assertEqual(available, {bad["run_id"]:False, good.parent.parent.name:True})
+        self.assertTrue((self.root/bad["receipt"]).is_file())
 
 
 if __name__ == "__main__":

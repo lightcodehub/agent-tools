@@ -133,13 +133,16 @@ def start(root, args):
     index = inventory.get("handoff", {})
     if not handoff:
         prepared["handoff"] = "缺开发交接，独立核对需求、快照及自测证据"
-    history = run_history.collect(root)
-    self_test_dates = review_readback.self_test_dates(root, index, history, before)
+    history = run_history.collect(root, candidate=before)
+    self_test_dates = review_readback.self_test_dates(root, index, history, before,
+                                                     as_of=datetime.fromisoformat(started))
     risks = active_checks.plan(inventory, patches)
     documents = {name: review_readback.capture(root, name, doc)[0]
                  for name, doc in inventory["rendered"].items()}
+    pending = [gap for doc in inventory["rendered"].values() for gap in doc.get("pending_steps", ())]
     pages = []
-    context = chain(review_context.lines(prepared, patches, inventory), run_history.lines(history),
+    warnings = (f"§9 未完成，交 developer 核实 {gap['file']}:{gap['line']} {gap['status']}" for gap in pending)
+    context = chain(review_context.lines(prepared, patches, inventory), warnings, run_history.lines(history),
                     active_checks.lines(risks))
     for i, body in enumerate(chunks(context), 1):
         out = work/f"context-{i}.json"
@@ -148,7 +151,7 @@ def start(root, args):
         pages.append(digest(body))
     state = dict(candidate=inventory["candidate"], inventory_sha256=inventory["inventory_sha256"], started=started,
                  handoff_sha256=index.get("sha256") if index.get("verified") else None,
-                 documents=documents, history=history, self_test_dates=self_test_dates,
+                 documents=documents, history=history, self_test_dates=self_test_dates, pending_steps=pending,
                  risks=risks, checkout=original, single_submission=True,
                  checkpoint=file_sha(work/"review.json"), handoff=handoff, consumers=args.consumer,
                  prior_runs=sorted(p.name for p in work.parent.parent.iterdir()),
@@ -160,18 +163,25 @@ def start(root, args):
     return 0
 
 
+def handoff_matches(root, state):
+    """Read the exact case index reviewed at start, also used by negative --session."""
+    if not state.get("handoff_sha256"):
+        return {}
+    raw = local(root, state["handoff"]).read_bytes()
+    if digest(raw) != state["handoff_sha256"]:
+        raise ValueError("handoff changed since start")
+    return json.loads(raw, object_pairs_hook=unique)["coverage"]["matched"]
+
+
 def negative_targets(root, session, module):
     """Use the reviewed handoff only as a name index, never as test evidence."""
     from coverage_map import inventory
     folder, state = load(root, session)
     if (folder/"closed.json").exists() or not state.get("handoff_sha256"):
         raise ValueError("--session requires an open review with a verified handoff")
-    path = local(root, state["handoff"])
-    if file_sha(path) != state["handoff_sha256"]:
-        raise ValueError("handoff changed since start")
-    matches = read(path)["coverage"]["matched"]
+    matches = handoff_matches(root, state)
     definitions, _ = inventory(root)
-    if file_sha(path) != state["handoff_sha256"] or snapshot(root) != state["candidate"]:
+    if file_sha(local(root, state["handoff"])) != state["handoff_sha256"] or snapshot(root) != state["candidate"]:
         raise ValueError("candidate or handoff changed during target selection")
     return {case: tests for case, tests in matches.items() if definitions[case]["module"] == module}
 
@@ -257,16 +267,44 @@ def report_facts(body, design, ledger, negatives, session, active=None):
     return facts
 
 
+def reviewed_mapping(root, state, normal, integration, requested, positive):
+    """Allow filling gaps, never a silent replacement of an already reviewed test."""
+    from coverage_map import inventory
+    from report_draft import read_mapping
+    known = handoff_matches(root, state)
+    extra = read_mapping(root, requested, state["candidate"]).get("cases", {})
+    for case, names in extra.items():
+        if case not in known:
+            continue
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+            raise ValueError(f"invalid test list for {case}")
+        proposed, previous = set(names), set(known[case])
+        if proposed - previous or (positive and previous - proposed):
+            raise ValueError(f"--map conflicts with reviewed handoff for {case}: "
+                             f"{known[case]!r} -> {names!r}. Reconcile the changed mapping before a new review.")
+    if known and not positive:
+        # Negative verdicts can use incomplete runs. Keep only the actually
+        # observed subset of the reviewed bindings, even without an explicit map.
+        definitions, _ = inventory(root)
+        seen = defaultdict(set)
+        for run in normal:
+            tag = "IT" if run["run_id"] in integration else "UT"
+            seen[run["module"], tag].update(c["name"] for c in run["cases"])
+        known = {case: found for case, names in known.items()
+                 if (found := sorted(seen[definitions[case]["module"], case.rsplit("-", 2)[1]].intersection(names)))}
+    return {"cases": {**known, **extra}}
+
+
 def verified_checks(root, folder, state, proofs, normal, integration, record, positive, *, mapping=None, matches=None):
     """Require the same test origin, including for supplemental, unnumbered negatives."""
     import negative
     from coverage_map import match_cases
     risks = state.get("risks", {})
     active = active_checks.resolve(root, folder, risks, proofs, normal, record.get("risks", []), positive)
+    targets = negative.check_targets(root, proofs, normal, integration=integration) if positive else {}
+    if mapping is not None:
+        matches = match_cases(root, normal, mapping)
     if positive:
-        targets = negative.check_targets(root, proofs, normal, integration=integration)
-        if mapping is not None:
-            matches = match_cases(root, normal, mapping)
         for key, items in active["evidence"].items():
             if not risks[key].get("scope", "").startswith("8.4"):
                 continue
@@ -279,7 +317,7 @@ def verified_checks(root, folder, state, proofs, normal, integration, record, po
 
 def finish(root, args, record):
     import negative
-    from report_draft import draft, has_pending, read_mapping
+    from report_draft import draft, has_pending
     from report_format import FINDING_CONFLICT, check_report
     from table_headers import parse_markdown
     folder, state = load(root, args.session)
@@ -308,6 +346,10 @@ def finish(root, args, record):
         raise ValueError("missing design decisions: " + str(design["unaccounted"][:10]))
     receipts = [*args.ut, *args.it, *args.negative]
     positive = record["report"].get("fields", {}).get("技术验收") == "PASS"
+    if positive and state.get("pending_steps"):
+        gap = state["pending_steps"][0]
+        raise ValueError(f"§9 未完成，无法核准 PASS。请 developer 核实 {gap['file']}:{gap['line']} "
+                         f"步骤 {gap['step']}（{gap['status']}）")
     if positive and set(record["report"].get("complete", [])) != ({"UT", "IT"} if args.it else {"UT"}):
         raise ValueError("full PASS requires explicit complete test inventory")
     if positive and not args.negative and not (args.no_negative or "").strip():
@@ -317,17 +359,17 @@ def finish(root, args, record):
         if path.parent.parent.name in state["prior_runs"] or (
                 datetime.fromisoformat(read(path)["started_at"]) < datetime.fromisoformat(state["started"])):
             raise ValueError(f"expected a new validator execution after start: {name}")
-    normal = [verify_receipt(root, name, role="validator", candidate=state["candidate"])
-              for name in args.ut + args.it] if positive else []
+    normal = [verify_receipt(root, name, role="validator", candidate=state["candidate"], require_pass=positive)
+              for name in args.ut + args.it]
     proofs = [negative.verify_negative(root, name, state["candidate"]) for name in args.negative]
     if len({p["run_id"] for p in proofs}) != len(proofs):
         raise ValueError("duplicate negative run")
     integration = {rec["run_id"] for rec in normal[len(args.ut):]}
-    mapping = args.mapping or state["handoff"]
     # Resolve the reviewed associations once. The fault check and the report must
     # refer to the same instances, even when --map lives outside the Git snapshot.
+    mapping = reviewed_mapping(root, state, normal, integration, args.mapping, positive)
     active, matches = verified_checks(root, folder, state, proofs, normal, integration, record, positive,
-                                      mapping=read_mapping(root, mapping, state["candidate"]) if positive else None)
+                                      mapping=mapping)
     plan = changes(record, state)
     plan["integration"]["counterexamples"].extend(active["examples"])
     path = folder/"report-draft.md"
@@ -346,7 +388,7 @@ def finish(root, args, record):
 
     def prepare_report(ledger):
         facts = report_facts(reviewed, design, ledger, proofs, args.session, active)
-        body = draft(root, args.ut, args.it, mapping, args.no_it,
+        body = draft(root, args.ut, args.it, no_it=args.no_it,
                      facts=facts, require_pass=positive, resolved_matches=matches)
         issues = check_report(body, parse_markdown(body), Path(__file__).resolve().parent.parent/"assets")
         conflict = next((item for item in issues if item["rule"] == FINDING_CONFLICT), None)
@@ -453,7 +495,8 @@ def check(root, args):
             data["active"] = active["summary"]
         documents = data["documents"]
         if verdict == "PASS":
-            data["status_gaps"] = list(review_readback.pending_status(root, documents, state))
+            data["status_gaps"] = list(review_readback.pending_status(
+                root, documents, state, matches=sub.get("matches")))
         extra = {}
         for name in dict.fromkeys(args.also):
             if name in documents:

@@ -98,6 +98,29 @@ class Engineering(unittest.TestCase):
         self.assertEqual(data["unmapped_tests"], [multi.TARGET])
         self.assertIn("计价-UT-001", data["missing_cases"])
 
+    def test_shards_must_be_distinguishable_in_the_selected_final_run(self):
+        folder = "tests/订单/unit"
+        text = (self.root/folder/"test_order.py").read_text()
+        other = self.f.write(folder+"/shard/test_order.py", text)
+        order = self.run_developer("订单", folder)
+        shard = self.run_developer("订单", folder+"/shard")
+        retry = self.run_developer("订单", folder)
+        for second, expected in ((shard, "distinct sources"), (retry, "final attempt")):
+            args = ["--root", ".", "--receipt", order, "--receipt", second]
+            for tool, extra in (("preflight.py", []), ("handoff.py", ["--request", "README.md"])):
+                issues = self.invoke(tool, *args, *extra, scripts=DEVELOPER, code=1)["issues"]
+                self.assertIn(expected, str(issues))
+                self.assertIn(multi.TARGET, str(issues))
+                if second == shard:
+                    self.assertIn("unit/shard/test_order.py", str(issues))
+        other.write_text(text.replace("test_total", "test_distinct"))
+        order = self.run_developer("订单", folder)
+        shard = self.run_developer("订单", folder+"/shard")
+        path = self.f.write("build/one.json", json.dumps({"cases":{"订单-UT-001":[multi.TARGET]}}))
+        actual = self.invoke("handoff.py", "--root", ".", "--request", "README.md",
+                             "--receipt", order, "--receipt", shard, "--map", path, scripts=DEVELOPER)
+        self.assertEqual(actual["unmapped_tests"], ["test_order.Order.test_distinct"])
+
     def test_same_name_is_not_a_match_in_another_suite(self):
         self.f.fixture.write(it=True)
         self.f.write("tests/订单/integration/test_order.py", (self.root/"tests/订单/unit/test_order.py").read_text())

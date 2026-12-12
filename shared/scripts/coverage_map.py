@@ -59,12 +59,11 @@ def inventory(root):
 
 
 def instance_scopes(root, receipts):
-    from test_origin import case_suites
-    scopes = defaultdict(set)
+    from test_origin import index_instances
+    selected = {}
     for record in receipts:
-        for item, suite in zip(record["cases"], case_suites(root, record)):
-            scopes[record["module"], item["name"]].add(suite)
-    return scopes
+        index_instances(root, record, selected)
+    return {key: set(origins) for key, origins in selected.items()}
 
 
 def match_cases(root, receipts, mapping, *, definitions=None, scopes=None):

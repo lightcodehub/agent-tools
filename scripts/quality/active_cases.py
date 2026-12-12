@@ -13,6 +13,7 @@ sys.path.insert(0, str(negative_cases.TOOLS))
 import acceptance
 import active_checks as active
 import document_gate
+import verify
 from contract_review import feature_links
 from snapshot import file_sha, verify_receipt
 from table_headers import scan
@@ -209,6 +210,47 @@ class Plan(unittest.TestCase):
         self.assertEqual({r["scope"]: r["cases"] for r in plans[1]},
                          {"3.1": ["订单-UT-001"], "3.2": ["订单-UT-002"],
                           "8.4/3.1": ["订单-IT-001"], "8.4/3.2": ["订单-IT-002"]})
+
+    def test_direct_case_restricts_evidence_within_the_same_feature(self):
+        fixture, _, text = self.two_features()
+        for kind, extra in (("IT", "零金额直接返回 | 返回零"),
+                            ("UT", "[退款](#refund) | 零金额 | 返回零 | 边界")):
+            row = next(line for line in text.splitlines() if line.startswith(f"| `订单-{kind}-002` |"))
+            text = text.replace(row, row + f"\n| `订单-{kind}-003` | {extra} | ⏳ 待实现 |")
+        plan = {r["scope"]: r for r in self.retry_plan(fixture, text)}
+        for scope, tag in (("3.2", "UT"), ("8.4/3.2", "IT")):
+            self.assertEqual(plan[scope]["cases"], [f"订单-{tag}-002"])
+            mapping = {f"订单-{tag}-002": ["retry"], f"订单-{tag}-003": ["zero"]}
+            proof = dict(evidence={"R1": [dict(kind="variant", test="zero", log="log")]})
+            with self.assertRaisesRegex(ValueError, "risk scope"):
+                active.verify_targets({"R1": plan[scope]}, proof, {"log": {"run"}},
+                                      {"run"} if tag == "IT" else set(), mapping)
+
+    def test_handoff_allows_supplement_not_reassignment(self):
+        fixture, _, text = self.two_features()
+        fixture.module.write_text(text)
+        root = fixture.project
+        handoff = root/"index.json"
+        binding = {"订单-IT-001": ["create"], "订单-IT-002": ["refund[1]", "refund[2]"]}
+        handoff.write_text(json.dumps({"coverage": {"matched": binding}}))
+        state = {"handoff": handoff.name, "handoff_sha256": file_sha(handoff), "candidate": "snapshot"}
+        path = root/"map.json"
+
+        def resolve(extra, positive=True):
+            path.write_text(json.dumps(dict(cases=extra)))
+            normal = [dict(module="订单", run_id="it", cases=[dict(name="refund[1]")])]
+            return verify.reviewed_mapping(root, state, normal, {"it"}, path, positive)["cases"]
+
+        self.assertEqual(resolve({"订单-UT-001": ["check"]}), {**binding, "订单-UT-001": ["check"]})
+        self.assertCountEqual(resolve({"订单-IT-002": ["refund[2]", "refund[1]"]})["订单-IT-002"],
+                              binding["订单-IT-002"])
+        for extra in ({"订单-IT-002": ["refund[1]"]}, {"订单-IT-002": [*binding["订单-IT-002"], "create"]},
+                      {"订单-IT-002": ["create"], "订单-IT-001": binding["订单-IT-002"]}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "conflicts with reviewed handoff"):
+                resolve(extra)
+        self.assertEqual(resolve({}, False), {"订单-IT-002": ["refund[1]"]})
+        with self.assertRaisesRegex(ValueError, "conflicts with reviewed handoff"):
+            resolve({"订单-IT-002": ["create"]}, False)
 
     def test_criteria_alone_keep_features_and_cited_suites_separate(self):
         fixture, _, linked = self.two_features()

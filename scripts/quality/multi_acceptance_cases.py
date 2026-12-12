@@ -94,7 +94,7 @@ class Entry(unittest.TestCase):
             text = text.replace("[示例](#create) | 示例 | 示例 | 边界", "[零元](#create) | 0 | 明确本模块的错误 | 边界")
             text = text.replace("| 示例 | [示例](#create)示例 | 示例 | ⏳ 待实现 |", criteria)
             text = text.replace("unit/示例", "unit/test_order.py").replace("integration/示例", "integration/test_entry.py")
-            self.designs[module] = write(f"design-doc/{module}/index.md", text)
+            self.designs[module] = write(f"design-doc/{module}/index.md", verify_cases.implemented(text))
         cases = {f"{module}-UT-001": [TARGET] for module in MODULES}
         cases["订单-IT-001"] = [ENTRY]
         self.mapping = write("build/map.json", json.dumps(dict(cases=cases)))
@@ -189,6 +189,14 @@ class Entry(unittest.TestCase):
         if not handoff:
             self.assertIn("unresolved active checks", self.cli(*finish, data=body, code=2))
             self.assertRegex(self.cli(*finish, "--negative", wrong_suite, data=body, code=2), r"integration|8\.4")
+        else:
+            override = self.project.write("build/override.json", json.dumps({"cases": {"订单-IT-001": [ENTRY, TARGET]}}))
+            self.assertIn("conflicts with reviewed handoff for 订单-IT-001",
+                          self.cli(*finish, "--negative", price, "--map", override, data=body, code=2))
+            self.assertFalse((self.root/"build/tests/runs"/session/"artifacts/closed.json").exists())
+            # A redundant entry must not discard either module's existing unit bindings.
+            override.write_text(json.dumps({"cases": {"订单-IT-001": [ENTRY]}}))
+            finish.extend(["--map", str(override)])
         result = json.loads(self.cli(*finish, "--negative", price, data=body))
         self.assertEqual(result["active"]["dispositions"], {"variant": 3})
         self.assertEqual(result["negative_checks"], 3)

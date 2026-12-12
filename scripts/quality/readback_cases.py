@@ -38,9 +38,9 @@ class SelfTestDates(unittest.TestCase):
         return dict(candidate=before, history=history,
                     self_test_dates=review_readback.self_test_dates(self.root, handoff or {}, history, before))
 
-    def check(self, state, day, valid=True):
+    def check(self, state, day, valid=True, *, matches=None):
         self.write(f"✅ 已完成 ({day})")
-        gaps = list(review_readback.pending_status(self.root, self.docs, state))
+        gaps = list(review_readback.pending_status(self.root, self.docs, state, matches=matches))
         self.assertEqual([gap["case"] for gap in gaps], [] if valid else ["订单-UT-001"], gaps)
 
     def test_keep_known_date_and_prevent_fabrication_without_receipts(self):
@@ -59,6 +59,75 @@ class SelfTestDates(unittest.TestCase):
         state = dict(candidate=snapshot(self.root), documents={name: original})
         self.check(state, "2024-02-29")
         self.check(state, "2024-03-01", False)
+
+    def test_preexisting_future_date_cannot_be_inherited(self):
+        self.write("✅ 已完成 (2099-12-31)")
+        state = self.state()
+        name = next(iter(self.docs))
+        original = review_readback.capture(self.root, name, acceptance.render(self.root, name))[0]
+        legacy = dict(candidate=state["candidate"], documents={name: original})
+        for session in (state, legacy):
+            self.check(session, "2099-12-31", False)
+            self.check(session, "自测日期未知")
+
+    def test_unfinished_implementation_step_blocks_whole_pass_without_editing_it(self):
+        self.write("✅ 已完成 (自测日期未知)")
+        before, step = self.design.read_text().split("## 9. ", 1)
+        plan, after = step.split("## 10. ", 1)
+        for status in ("⏳ 待实现", "🔄 待迭代", "🧪 待测试", "✅ 已完成 (2024-02-29)"):
+            with self.subTest(status=status):
+                text = before+"## 9. "+plan.replace("✅ 已完成", status)+"## 10. "+after
+                self.design.write_text(text)
+                gaps = list(review_readback.pending_status(self.root, self.docs, self.state()))
+                if status.startswith("✅"):
+                    self.assertEqual(gaps, [])
+                else:
+                    gap, = gaps
+                    self.assertEqual((gap["field"], gap["owner"], gap["status"]), ("§9 实施步骤", "developer", status))
+                    self.assertIn(status, text.splitlines()[gap["line"]-1])
+                self.assertEqual(self.design.read_text(), text)
+
+    def test_sealed_mapping_recovers_same_source_date_without_handoff(self):
+        command = ["--module", "订单", "--", sys.executable, "-B", "-m", "unittest",
+                   "discover", "-s", "tests/订单/unit"]
+        run = self.project.cli("--role", "developer", *command, command="test_run.py")
+        receipt = self.root/run["receipt"]
+        data = json.loads(receipt.read_text())
+        data.update(started_at="2024-02-29T23:59:59+14:00", ended_at="2024-03-01T00:00:01+14:00")
+        receipt.write_text(json.dumps(data))
+        state = self.state()
+        # The same instant can still be on February 29 in the validator's zone.
+        state["started"] = "2024-02-29T10:05:00Z"
+        self.assertEqual(state["self_test_dates"]["observed"], {})
+        cases = {"订单-UT-001": ["test_order.Order.test_total"]}
+        self.check(state, "2024-03-01", matches=cases)
+        self.check(state, "自测日期未知", False, matches=cases)
+        self.check(state, "2024-02-29", False, matches=cases)
+        self.check(state, "自测日期未知", matches={"订单-UT-001": ["other.Order.test_total"]})
+        self.check(state, "自测日期未知", matches={"订单-UT-001": ["test_order.Order.test_total", "new_case"]})
+        self.check(dict(state, started="2024-02-29T09:58:00Z"), "自测日期未知", matches=cases)
+        receipt.write_text(receipt.read_text()+" ")
+        with self.assertRaisesRegex(ValueError, "receipt changed"):
+            self.check(state, "2024-03-01", matches=cases)
+
+    def test_retries_do_not_absorb_dates_from_a_different_source(self):
+        source = self.root/"tests/订单/unit/test_order.py"
+        self.project.write("tests/订单/unit/other/test_order.py", source.read_text())
+        command = ["--module", "订单", "--", sys.executable, "-B", "-m", "unittest", "discover", "-s"]
+        for day, folder in enumerate(("unit", "unit", "unit/other"), 1):
+            run = self.project.cli("--role", "developer", *command, "tests/订单/"+folder, command="test_run.py")
+            receipt = self.root/run["receipt"]
+            data = json.loads(receipt.read_text())
+            stamp = f"2024-01-0{day}T12:00:00+08:00"
+            data.update(started_at=stamp, ended_at=stamp)
+            receipt.write_text(json.dumps(data))
+            if day == 2:
+                retries = self.state()
+        cases = {"订单-UT-001": ["test_order.Order.test_total"]}
+        mixed = self.state()
+        self.check(retries, "2024-01-02", matches=cases)
+        self.check(mixed, "自测日期未知", matches=cases)
+        self.check(mixed, "2024-01-03", False, matches=cases)
 
     def test_case_specific_developer_evidence_and_legacy_handoff(self):
         command = ["--module", "订单", "--", sys.executable, "-B", "-m", "unittest",

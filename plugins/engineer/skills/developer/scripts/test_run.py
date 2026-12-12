@@ -17,7 +17,7 @@ import time
 import uuid
 
 from snapshot import file_sha, local, project, require_ignored, snapshot
-from test_results import parse, verdict
+from test_results import invocation, parse, verdict
 
 
 # Run under the requested project Python. No sitecustomize, PYTHONPATH or generated files.
@@ -101,36 +101,7 @@ unittest.main(module=None, testRunner=Runner)
 
 
 def prepare(argv, artifacts, data, junit):
-    name = Path(argv[0]).stem if argv[0].endswith(".exe") else Path(argv[0]).name
-    idx = 1
-    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", name):
-        while idx < len(argv) and re.fullmatch(r"-[BEIsSu]+", argv[idx]):
-            idx += 1
-        # -B disables writes, but stale timestamp-based bytecode can still be read.
-        # -I and -E also ignore the environment override used for pytest entry points.
-        if any("E" in arg or "I" in arg for arg in argv[1:idx]):
-            flags = ["-B", "-X", "pycache_prefix=" + str(artifacts / "pycache")]
-            argv = [*argv[:idx], *flags, *argv[idx:]]
-            idx += len(flags)
-        if argv[idx:idx+2] == ["-m", "unittest"]:
-            return "unittest", [*argv[:idx], "-c", OBSERVER, *argv[idx+2:]], artifacts / "events.jsonl"
-        if argv[idx:idx+2] == ["-m", "pytest"]:
-            name, idx = "pytest", idx + 2
-    if name in ("pytest", "py.test"):
-        if any(arg.partition("=")[0] in ("--junitxml", "--junit-xml", "--basetemp") for arg in argv[idx:]):
-            raise ValueError("omit pytest --junitxml and --basetemp, this runner sets both")
-        flags = ["--junitxml=" + str(junit), "--basetemp=" + str(data / "pytest"),
-                 "-o", "cache_dir=" + str(artifacts / "cache")]
-        return "junit", [*argv[:idx], *flags, *argv[idx:]], junit
-    if name == "go" and argv[1:2] == ["test"] and "-json" in argv[2:]:
-        return "go", argv, artifacts / "go.log"
-    if name == "flutter" and argv[1:2] == ["--no-version-check"]:
-        idx += 1
-    if name in ("dart", "flutter") and argv[idx:idx+1] == ["test"]:
-        return "dart", argv, artifacts / "dart.log"
-    if any("{junit}" in arg for arg in argv[1:]):
-        return "junit", [argv[0], *(arg.replace("{junit}", str(junit)) for arg in argv[1:])], junit
-    return "unknown", argv, artifacts / "unknown.log"
+    return invocation(argv, artifacts, data, junit, observer=OBSERVER)
 
 
 def signal_group(child, sig):

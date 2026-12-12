@@ -12,7 +12,7 @@ from document_gate import sha
 from handoff import run as verify_handoff
 from rendered_prose import review_rendering
 from snapshot import file_sha, local, project, snapshot
-from table_headers import parse_markdown
+from table_headers import parse_markdown, scan
 
 
 def handoff_info(root, selection):
@@ -39,6 +39,19 @@ def handoff_info(root, selection):
                 receipts=list(record["receipts"]))
 
 
+def pending_steps(name, table):
+    """Read developer-owned §9 steps without making them writable by the reviewer."""
+    cols = table["fields"]
+    if {"状态", "步骤", "实施内容"} <= set(cols):
+        for n, row in table["rows"]:
+            if n in table["groups"]:
+                continue
+            value = row[cols.index("状态")]
+            if not value.startswith("✅ 已完成"):
+                yield dict(file=name, line=n, field="§9 实施步骤", status=value, owner="developer",
+                           step=row[cols.index("步骤")], expected="由 developer 核实并完成实施步骤")
+
+
 def render(root, name, expected=None):
     """Compact lossless projection of every inline node, grouped by source span and table column."""
     path = local(root, name)
@@ -53,6 +66,11 @@ def render(root, name, expected=None):
     info, hints, blocks = review_rendering(text, include_nodes=True, tokens=tokens)
     if not info["parser"] or info["blocks"] != len(blocks):
         raise ValueError(f"incomplete rendering for {name}")
+    # Use the same rendered tables as final readback. No second Markdown parse.
+    if name.startswith("design-doc/") and name.endswith("/index.md") and name.count("/") == 2:
+        gaps = [gap for table in scan(text, tokens)[1] for gap in pending_steps(name, table)]
+        if gaps:
+            info["pending_steps"] = gaps
     grouped = {}
     for block in blocks:
         # Only literal text is encoded as a bare string. Other types keep their explicit names.

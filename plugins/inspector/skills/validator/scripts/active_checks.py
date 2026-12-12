@@ -91,20 +91,22 @@ def ownership(groups):
 
 def eligible(scope, hits, cases, criteria, by_case):
     """Constrain explicitly owned rows. A general module-level lead has no inferred owner."""
+    direct = {case for n in hits if n not in criteria for case in cases.get(n, ())}
+    if direct:
+        # The risk is named in §8. Other tests of that same entry may exercise
+        # completely different branches, even if §10 cites the entire group.
+        return sorted(direct)
+    refs = {case for n in hits if n in criteria for case in cases[n]}
     if scope.startswith(("8.2@", "8.4@", "10@")):
-        return sorted({case for n in hits for case in cases.get(n, ())})
+        return sorted(refs)
     feature = scope.removeprefix("8.4/")
     if not feature.startswith("3."):
         return None
     candidates = {k for k, features in by_case.items() if feature in features}
     if scope.startswith("8.4/"):
         return sorted(k for k in candidates if k.rsplit("-", 2)[1] == "IT")
-    if any(n in cases and n not in criteria for n in hits):
-        return sorted(k for k in candidates if k.rsplit("-", 2)[1] == "UT")
-    if all(n in criteria for n in hits):
-        refs = {k for n in hits for k in cases[n]}
-        if refs:
-            return sorted(k for k in refs if not by_case.get(k) or k in candidates)
+    if refs:
+        return sorted(k for k in refs if not by_case.get(k) or k in candidates)
     return sorted(candidates)
 
 

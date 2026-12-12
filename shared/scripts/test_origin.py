@@ -54,7 +54,7 @@ def command_suite(record, suite=None):
     return next(iter(found), None)
 
 
-def native_suites(root, record, suite):
+def native_origins(root, record, suite):
     """Prefer actual Go packages and Dart suite events over a broad test invocation."""
     cases = record["cases"]
     sources = []
@@ -69,13 +69,15 @@ def native_suites(root, record, suite):
         check(dart(log, {}, sources=sources) == cases, "inconsistent Dart events")
     else:
         raise ValueError("unsupported test framework")
-    tags = []
-    for source in sources:
+    origins = []
+    for item, source in zip(cases, sources):
         path = Path(source) if source else Path()
         if path.is_absolute() and path.is_relative_to(record["cwd"]):
             path = path.relative_to(record["cwd"])
-        tags.append(check_owner(path, record["module"], suite) or command_suite(record, suite))
-    return tags
+        tag = check_owner(path, record["module"], suite) or command_suite(record, suite)
+        origin = item.get("package") or (path.as_posix() if source else tuple(record["argv"]))
+        origins.append((tag, origin))
+    return origins
 
 
 def test_origin(root, module, record, name, node, cwd, suite=None, *, allow_unknown=False):
@@ -134,12 +136,31 @@ def case_origins(root, record, suite=None, *, allow_unknown=False):
                         suite, allow_unknown=allow_unknown) for item, node in zip(record["cases"], nodes)]
 
 
-def case_suites(root, record, suite=None):
-    """Recognise standard suite origins, preserving an unknown suite for non-standard layouts."""
+def instance_origins(root, record, suite=None):
+    """Return the observed suite and source of each instance, in event order."""
     if not record["cases"]:
         return []
     if record["framework"] in ("go", "dart"):
-        return native_suites(root, record, suite)
+        return native_origins(root, record, suite)
     origins = case_origins(root, record, suite, allow_unknown=True)
-    return [check_owner(Path(origin), record["module"], suite) if isinstance(origin, str)
-            else command_suite(record, suite) for origin in origins]
+    return [(check_owner(Path(origin), record["module"], suite) if isinstance(origin, str)
+             else command_suite(record, suite), origin) for origin in origins]
+
+
+def case_suites(root, record, suite=None):
+    return [tag for tag, _ in instance_origins(root, record, suite)]
+
+
+def index_instances(root, record, selected):
+    """A name-only case map cannot distinguish two final attempts or two different shards."""
+    origins = instance_origins(root, record)
+    for item, (tag, origin) in zip(record["cases"], origins):
+        key = (record["module"], item["name"])
+        entries = selected.setdefault(key, {})
+        if tag in entries or None in entries or (entries and tag is None):
+            old = entries.get(tag) or entries.get(None) or next(iter(entries.values()))
+            reason = ("use the final attempt only" if old == origin else
+                      "distinct sources, qualify the test names or run with a common discovery root")
+            raise ValueError(f"duplicate instance in {key[0]} ({tag or 'unknown suite'}): {key[1]}, "
+                             f"{old} / {origin}. {reason}")
+        entries[tag] = origin
