@@ -73,6 +73,59 @@ class Plan(unittest.TestCase):
         risks = self.plan(["orders"], ["api.ts"], doc)
         self.assertEqual([r["topic"] for r in risks.values()], ["失败恢复"])
 
+    def test_collaboration_features_and_integration_remain_separate(self):
+        design = """# 模块：{module}
+
+## 1. 模块概述
+
+### 1.1 依赖说明
+
+| 依赖模块 | 预期用途 | 关联接口或类型 |
+| --- | --- | --- |
+| 库存 | 拒绝缺货订单 | reserve |
+| 计价 | 拒绝负数金额 | price |
+
+### 1.2 调用方约束
+
+| 调用方 | 调用约束 |
+| --- | --- |
+| 商店 | 权限校验 |
+
+### 1.3 外部依赖
+
+| 外部服务 | 调用接口 | 失败处理 |
+| --- | --- | --- |
+| 快递 | place | 超时 |
+
+## 3. 功能行为与接口
+
+### 3.1 预订
+
+失败后重试。
+
+### 3.2 撤销
+
+失败后重试。
+
+## 8. 测试设计
+
+### 8.4 项目内集成验证
+
+跨实例隔离。
+
+## 10. 验收标准
+
+失败后重试。
+"""
+        risks = self.plan(["orders", "store"], ["orders.py", "store.py"], design)
+        for module in ("orders", "store"):
+            rows = [entry for entry in risks.values() if entry["module"] == module]
+            self.assertEqual(len(rows), 7)
+            self.assertEqual([r["scope"] for r in rows if r["topic"] == "失败恢复"], ["3.1", "3.2"])
+            scopes = [r["scope"].partition("@")[0] for r in rows]
+            self.assertCountEqual(scopes, ["1.1", "1.1", "1.2", "1.3", "3.1", "3.2", "8.4"])
+        self.assertEqual(risks, self.plan(["store", "orders"], ["store.py", "orders.py"], design))
+
     def test_visible_clauses_include_links_cases_and_acceptance(self):
         risks = self.plan(["orders"], ["orders.py"])
         lines = {entry["topic"]: entry["lines"] for entry in risks.values()}
@@ -87,6 +140,16 @@ class Plan(unittest.TestCase):
         output = list(active.lines(risks))
         for key, item in risks.items():
             self.assertTrue(any(line.startswith(key+" ") and item["topic"] in line for line in output))
+
+    def test_case_only_risks_keep_feature_ownership_with_localized_headings(self):
+        name = "design-doc/orders/index.md"
+        doc = dict(rows=[[1, 1, [None, "8.2、测试用例"]],
+                         [2, 2, [1, "预订失败后重试"]], [3, 3, [1, "撤销失败后重试"]]])
+        groups = [dict(kind="章节", file="orders/index.md", rows=[[1, 1]]),
+                  dict(kind="用例归属", file="orders/index.md", shared={}, columns=["n", "line", "reverse"],
+                       rows=[[2, 2, ["3.1、预订"]], [3, 3, ["3.2. 撤销"]]])]
+        risks = active.plan(dict(rendered={name: doc}, groups=groups), {"b1": [{"path": "orders.py"}]})
+        self.assertEqual([(r["scope"], r["lines"]) for r in risks.values()], [("3.1", [2]), ("3.2", [3])])
 
     def test_unrelated_links_do_not_create_promises_and_negations_remain_questions(self):
         template = """# 模块：{module}
@@ -203,6 +266,8 @@ class Contract(unittest.TestCase):
         self.assertEqual(result["logs"], {probe.relative_to(self.root).as_posix(): file_sha(probe)})
         self.assertEqual(result["summary"]["dispositions"], {"probe": 1, "na": 1})
         self.assertEqual(result["summary"]["distinct_faults"], 0)
+        with self.assertRaisesRegex(ValueError, "distinct observation"):
+            self.resolve([row, ["R2", "probe", "probe.log", text]])
         with self.assertRaises(ValueError):
             self.resolve([["R1", "blocked", "缺少依赖"], second])
         incomplete = self.resolve([["R1", "blocked", "缺少依赖"]], positive=False)

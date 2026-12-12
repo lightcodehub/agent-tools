@@ -65,7 +65,7 @@ def main():
                           "design_probes_cases", "test_run_cases", "preflight_cases", "engineering_cases",
                           "report_draft_cases", "release_cases", "stack_review", "contracts", "changes", "reports",
                           "risk_cases", "coordinator", "compact_contract_cases", "acceptance_cases",
-                          "verify_cases", "active_cases", "negative_cases", "review_context_cases",
+                          "verify_cases", "active_cases", "multi_acceptance_cases", "negative_cases", "review_context_cases",
                           "run_history_cases", "readback_cases",
                           "delivery", "benchmark_cases", "distribution")},
     }

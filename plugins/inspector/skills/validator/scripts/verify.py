@@ -255,6 +255,22 @@ def report_facts(body, design, ledger, negatives, session, active=None):
     return facts
 
 
+def verified_checks(root, folder, state, proofs, normal, integration, record, positive):
+    """Require the same test origin, including for supplemental, unnumbered negatives."""
+    import negative
+    risks = state.get("risks", {})
+    active = active_checks.resolve(root, folder, risks, proofs, normal, record.get("risks", []), positive)
+    if positive:
+        targets = negative.check_targets(root, proofs, normal, integration=integration)
+        for key, items in active["evidence"].items():
+            if not risks[key].get("scope", "").startswith("8.4"):
+                continue
+            for item in items:
+                if item["kind"] == "variant" and not (integration or set()).intersection(targets[item["log"]]):
+                    raise ValueError(f"{key}: §8.4 must match a passing integration test from --it")
+    return active
+
+
 def finish(root, args, record):
     import negative
     from report_draft import draft, has_pending
@@ -300,8 +316,8 @@ def finish(root, args, record):
     proofs = [negative.verify_negative(root, name, state["candidate"]) for name in args.negative]
     if len({p["run_id"] for p in proofs}) != len(proofs):
         raise ValueError("duplicate negative run")
-    active = active_checks.resolve(root, folder, state.get("risks", {}), proofs, normal,
-                                   record.get("risks", []), positive)
+    integration = {rec["run_id"] for rec in normal[len(args.ut):]}
+    active = verified_checks(root, folder, state, proofs, normal, integration, record, positive)
     plan = changes(record, state)
     plan["integration"]["counterexamples"].extend(active["examples"])
     path = folder/"report-draft.md"
@@ -352,6 +368,7 @@ def finish(root, args, record):
     hashes = {p:file_sha(local(root, p)) for p in bound}
     hashes.update(active["logs"])
     review.publish(submission, versioned(dict(input=record, normal=args.ut+args.it, negative=args.negative,
+                 integration=sorted(integration),
                  active=active, preview=preview, no_negative=args.no_negative, hashes=hashes)))
     review.publish(seal, dict(session=args.session, submission_sha256=file_sha(submission)))
     output = dict(changes=change, design=design, active=active["summary"],
@@ -406,8 +423,9 @@ def check(root, args):
             if rec["run_id"] not in text:
                 raise ValueError("missing independent run ID: " + rec["run_id"])
         if "risks" in state:
-            active = active_checks.resolve(root, folder, state["risks"], proofs, normal,
-                                           sub["input"].get("risks", []), verdict == "PASS")
+            integration = set(sub["integration"]) if "integration" in sub else None
+            active = verified_checks(root, folder, state, proofs, normal, integration,
+                                     sub["input"], verdict == "PASS")
             if active != sub.get("active"):
                 raise ValueError("active check evidence changed")
             data["active"] = active["summary"]

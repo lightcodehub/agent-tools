@@ -83,6 +83,8 @@ def binding_items(docs, project, paths):
                     purpose=row['binding']['purpose'], targets=target_info)
         if not targets:
             item['review'] = '未定位到关联接口或类型的链接，核实本行声明与定义'
+        elif module not in sources:
+            item['review'] = '未指定 --consumer，须人工核实本模块生产调用位置及实际绑定'
         yield item
 
 

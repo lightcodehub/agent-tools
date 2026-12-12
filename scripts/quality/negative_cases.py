@@ -16,8 +16,8 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[2] / "plugins/inspector/skills/validator/scripts"
 sys.path.insert(0, str(TOOLS))
 from delivery import digest
-from negative import attempt, main, select_targets, verify_negative
-from snapshot import verify_receipt
+from negative import attempt, check_targets, main, select_targets, verify_negative
+from snapshot import file_sha, verify_receipt
 
 
 COMMAND = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
@@ -85,6 +85,70 @@ class Negative(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_negative(self.root, self.path)
         return json.loads(self.path.read_text())
+
+    def normal(self, command, module="demo"):
+        proc = subprocess.run([sys.executable, "-B", TOOLS/"test_run.py", "--root", self.root,
+                               "--role", "validator", "--module", module, "--", *command],
+                              text=True, capture_output=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        return verify_receipt(self.root, json.loads(proc.stdout)["receipt"], role="validator")
+
+    def test_same_name_in_another_module_suite_or_source_is_not_evidence(self):
+        provider = self.root/"src/provider/calc.py"
+        provider.parent.mkdir(parents=True)
+        provider.write_text(SOURCE)
+        for folder in ("demo/unit", "demo/integration", "other/unit"):
+            path = self.root/"tests"/folder/"test_calc.py"
+            path.parent.mkdir(parents=True)
+            path.write_text("""import unittest
+from src.provider.calc import add
+class Contract(unittest.TestCase):
+    def test_sum(self):
+        self.assertEqual(add(1), 3)
+""")
+        case = ["plain label", "src/provider/calc.py", *CASE[2:]]
+        unit = [*COMMAND[:-2], "tests/demo/unit", "-v"]
+        integration = [*COMMAND[:-2], "tests/demo/integration", "-v"]
+        other = [*COMMAND[:-2], "tests/other/unit", "-v"]
+        wrong = self.invoke([case], valid=False, command=other)
+        self.assertIn("belongs to other", wrong["results"][0]["reason"])
+        proof = self.invoke([case], command=[*integration, "-k", "{test}"])
+        run = self.normal(integration)
+        unit_run = self.normal(unit)
+        self.assertEqual(check_targets(self.root, [], [run]), {})
+        self.assertEqual(check_targets(self.root, [proof], [unit_run, run]),
+                         {proof["results"][0]["log"]: [run["run_id"]]})
+        check_targets(self.root, [proof], [unit_run, run], integration={run["run_id"]})
+        with self.assertRaisesRegex(ValueError, "expected integration test source"):
+            check_targets(self.root, [], [unit_run], integration={unit_run["run_id"]})
+        with self.assertRaisesRegex(ValueError, "expected unit test source"):
+            check_targets(self.root, [proof], [run], integration=set())
+        for mismatch in (unit_run, self.normal(other, "other"), dict(run, framework="junit"),
+                         dict(run, candidate="0"*64)):
+            with self.assertRaises(ValueError):
+                check_targets(self.root, [proof], [mismatch])
+
+        # Legacy normal observations have no source field. Only their actual discovery root can bind them.
+        path = self.root/run["events"]
+        events = [json.loads(line) for line in path.read_text().splitlines()]
+        for event in events:
+            event.pop("source", None)
+        path.write_text("".join(json.dumps(event)+"\n" for event in events))
+        legacy = dict(run, events_sha256=file_sha(path))
+        check_targets(self.root, [proof], [legacy])
+        with self.assertRaises(ValueError):
+            check_targets(self.root, [proof], [dict(legacy, argv=unit)])
+
+        # Even a matching file checksum cannot turn an alternate source into the selected test.
+        variant = proof["results"][0]
+        path = self.root/variant["events"]
+        path.write_text(path.read_text().replace("tests/demo/integration/", "tests/demo/unit/"))
+        variant["events_sha256"] = file_sha(path)
+        del proof["sha256"]
+        proof["sha256"] = digest(proof)
+        self.path.write_text(json.dumps(proof))
+        with self.assertRaisesRegex(ValueError, "test source changed"):
+            verify_negative(self.root, self.path)
 
     def test_batch_isolated_exact_exception_and_control(self):
         other = dict(label="bad input", path="calc.py", old="return x + 2",
@@ -211,8 +275,33 @@ sys.exit(int(bad))
         with self.assertRaisesRegex(ValueError, "unittest"):
             self.invoke([[*CASE[:4], "sum", "wrong sum"]], command=cmd, jobs=2)
         self.assertFalse((self.root / "build").exists())
-        self.invoke([[*CASE[:4], "sum", "wrong sum"]], command=cmd)
+        proof = self.invoke([[*CASE[:4], "sum", "wrong sum"]], command=cmd)
+        run = self.normal(cmd)
+        check_targets(self.root, [proof], [run])
+        with self.assertRaises(ValueError):
+            check_targets(self.root, [proof], [dict(run, argv=[*cmd, "other"])])
         self.invoke([[*CASE[:4], "sum", "wrong sum", "TypeError"]], valid=False, command=cmd)
+
+    def test_junit_testcase_source_is_bound_even_with_identical_names(self):
+        (self.root / "other.py").write_text("# a different suite\n")
+        (self.root / "runner.py").write_text("""from calc import add
+from pathlib import Path
+import sys
+bad = add(1) != 3
+result = '<failure type="AssertionError" message="wrong sum"/>' if bad else ''
+src = sys.argv[2] if bad else sys.argv[3]
+Path(sys.argv[1]).write_text(f'<testsuite><testcase name="sum" file="{src}">{result}</testcase></testsuite>')
+print('done')
+sys.exit(int(bad))
+""")
+        base = [sys.executable, "runner.py", "{junit}"]
+        cases = [[*CASE[:4], "sum", "wrong sum"]]
+        self.invoke(cases, valid=False, command=[*base, "runner.py", "other.py"])
+        cmd = [*base, "runner.py", "runner.py"]
+        proof = self.invoke(cases, command=cmd)
+        check_targets(self.root, [proof], [self.normal([*cmd, "--verbose"])])
+        with self.assertRaisesRegex(ValueError, "matching normal test source"):
+            check_targets(self.root, [proof], [self.normal([*base, "other.py", "other.py"])])
 
 
 if __name__ == "__main__":

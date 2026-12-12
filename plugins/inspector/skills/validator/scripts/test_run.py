@@ -27,6 +27,16 @@ import json, os, sys, unittest
 stream = open(os.environ['TEST_ARTIFACTS'] + '/events.jsonl', 'x', encoding='utf-8')
 count = 0
 
+def observation(test, status):
+    owner = getattr(test, 'test_case', test)
+    module = sys.modules.get(type(owner).__module__)
+    filename = getattr(module, '__file__', None)
+    try:
+        source = os.path.relpath(filename).replace(os.sep, '/') if filename else None
+    except ValueError:
+        source = None
+    return dict(name=test.id(), status=status, source=source)
+
 class Observed(unittest.TextTestResult):
     def startTest(self, test):
         self.children = False
@@ -35,7 +45,7 @@ class Observed(unittest.TextTestResult):
 
     def record(self, test, status):
         global count
-        print(json.dumps(dict(name=test.id(), status=status)), file=stream, flush=True)
+        print(json.dumps(observation(test, status)), file=stream, flush=True)
         count += 1
 
     def addSubTest(self, test, subtest, err):

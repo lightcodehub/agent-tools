@@ -41,7 +41,7 @@ GitHub Actions 在 push、PR 和手动触发时检查 Markdown 格式，运行 L
 
 按[文档交付检查](../shared/references/document-gate.md)核对设计和报告。五份设计模板只改共享源，然后同步角色副本。报告三份模板由 validator 维护。变更字段名称、枚举、定位或可选规则时，联动检查器与三组回归 `design_format_cases.py`、`report_format_cases.py`、`document_gate_cases.py`。同时核对旧材料的适用版本。JSON 提取格式发生不向后兼容的变化时升级 `schema`，不允许默默丢弃下游依赖的字段。
 
-[工作树首验](../plugins/inspector/skills/validator/references/verify.md)的回归包括 `verify_cases.py` 的独立运行、生成草稿与写回联检，`active_cases.py` 的风险归属与独立证据，`negative_cases.py` 的串行、并行原版对照及目标异常，`review_context_cases.py` 的同版渲染和原始补丁比对，以及 `report_draft_cases.py` 的真实回执与验收项关联。缺页、旧版证据、漏项和篡改均需保留失败用例。
+[工作树首验](../plugins/inspector/skills/validator/references/verify.md)的回归包括 `verify_cases.py` 的独立运行、生成草稿与写回联检，`active_cases.py` 的风险归属与独立证据，`multi_acceptance_cases.py` 的同名测试、跨模块调用与集成验收，`negative_cases.py` 的串行、并行原版对照及目标异常，`review_context_cases.py` 的同版渲染和原始补丁比对，以及 `report_draft_cases.py` 的真实回执与验收项关联。缺页、旧版证据、漏项和篡改均需保留失败用例。
 
 ### 发布候选预检
 

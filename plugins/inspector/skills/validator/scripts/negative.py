@@ -38,10 +38,7 @@ class Diagnostic(Observed):
 
     def record(self, test, status):
         global count
-        owner = getattr(test, 'test_case', test)
-        module = sys.modules.get(type(owner).__module__)
-        source = os.path.relpath(getattr(module, '__file__', '') or '.')
-        row = dict(name=test.id(), status=status, source=source)
+        row = observation(test, status)
         if self.error and status in ('FAIL', 'ERROR'):
             cls, value, _ = self.error
             prefix = '' if cls.__module__ == 'builtins' else cls.__module__ + '.'
@@ -155,7 +152,108 @@ def attempt(root, folder, files, argv, spec, key, timeout, replacement=None):
         shutil.rmtree(local(root, data))
 
 
-def observed(root, folder, record, spec, argv, key):
+def legacy_source(argv, name):
+    """Recover a conventional unittest path only for receipts predating source observations."""
+    parts = name.split(" ", 1)[0].split(".")[:-2]
+    check(parts and all(p.isidentifier() for p in parts), "cannot resolve legacy unittest source")
+    base = Path()
+    if "discover" in argv:
+        args = argv[argv.index("discover")+1:]
+        start = args[0] if args and not args[0].startswith("-") else "."
+        top = None
+        for i, arg in enumerate(args):
+            flag, sep, value = arg.partition("=")
+            if flag not in ("-s", "--start-directory", "-t", "--top-level-directory"):
+                continue
+            if not sep:
+                check(i+1 < len(args), "missing unittest discovery path")
+                value = args[i+1]
+            if flag in ("-t", "--top-level-directory"):
+                top = value
+            else:
+                start = value
+        base = Path(top or start)
+    return base.joinpath(*parts).with_suffix(".py")
+
+
+def check_owner(path, module, suite=None):
+    parts = path.parts
+    if len(parts) >= 3 and parts[0] == "tests" and parts[2] in ("unit", "integration"):
+        check(parts[1] == module, f"test source belongs to {parts[1]}, not {module}: {path}")
+        check(not suite or parts[2] == suite, f"expected {suite} test source, found {path}")
+
+
+def test_origin(root, module, record, name, node, cwd, suite=None):
+    """Bind the actual test, not the production file, to its owner and suite."""
+    if record["framework"] == "unittest":
+        value = node["source"] if "source" in node else legacy_source(record["argv"], name)
+        check(value, f"unknown unittest source: {name}")
+    else:
+        value = node.get("file")
+        if not value:
+            # Many JUnit emitters have no file attribute. Never match two different
+            # commands by test name alone in that case.
+            for arg in record["argv"]:
+                check_owner(Path(arg.partition("::")[0].partition("=")[-1]), module, suite)
+            return tuple(record["argv"])
+    path = Path(value)
+    if path.is_absolute():
+        path = path.relative_to(cwd)
+    check_owner(path, module, suite)
+    check(local(root, path).is_file(), f"unresolved test source: {path}")
+    return path.as_posix()
+
+
+def check_targets(root, proofs, normal, *, integration=None):
+    """Map each verified fault log to the normal runs of that exact test and source."""
+    if not proofs and integration is None:
+        return {}
+    candidate = snapshot(root)
+    required = {(proof["module"], row["framework"], row["test"]) for proof in proofs for row in proof["results"]}
+    targets, matches = {}, {}
+    for rec in normal:
+        check(rec["candidate"] == candidate and rec["role"] == "validator" and rec["phase"] == "normal"
+              and rec["status"] == "PASS", "need same-candidate passing validator runs")
+        identity = rec["module"], rec["framework"]
+        if rec["framework"] not in ("unittest", "junit"):
+            continue
+        suite = None if integration is None else ("integration" if rec["run_id"] in integration else "unit")
+        source = local(root, rec["events"])
+        expected = "events.jsonl" if rec["framework"] == "unittest" else "junit.xml"
+        check(source.name == expected, "normal event source does not match test framework")
+        check(file_sha(source) == rec["events_sha256"], "normal events changed")
+        if rec["framework"] == "unittest":
+            nodes = [item for item in events(source) if "name" in item]
+        else:
+            nodes = list(ET.parse(source).iter("testcase"))
+        check(len(nodes) == len(rec["cases"]), "inconsistent normal events")
+        for case, node in zip(rec["cases"], nodes):
+            name = case["name"]
+            origin = test_origin(root, rec["module"], rec, name, node, rec["cwd"], suite)
+            if (*identity, name) in required:
+                targets.setdefault((*identity, name, origin), []).append(rec["run_id"])
+    for proof in proofs:
+        check(proof["candidate"] == candidate, "stale negative candidate")
+        folder = local(root, proof["receipt"]).parent.parent
+        for i, row in enumerate(proof["results"]):
+            source = local(root, row["events"])
+            check(file_sha(source) == row["events_sha256"], "negative events changed")
+            name = row["test"]
+            if row["framework"] == "unittest":
+                node = next((item for item in events(source) if item.get("name") == name), None)
+            else:
+                node = next((item for item in ET.parse(source).iter("testcase")
+                             if ".".join(filter(None, (item.get("classname"), item.get("name")))) == name), None)
+            check(node is not None, "missing negative target")
+            origin = test_origin(root, proof["module"], row, name, node, folder/"data"/f"variant-{i}"/"project")
+            key = proof["module"], row["framework"], name, origin
+            check(key in targets,
+                  f"negative target has no matching normal test source: {proof['module']} {name}")
+            matches[row["log"]] = targets[key]
+    return matches
+
+
+def observed(root, folder, record, spec, argv, key, module):
     artifacts = folder / "artifacts" / key
     args, framework, _, source = command_for(argv, spec, artifacts, folder / "data" / key)
     check(record["argv"] == args and record["framework"] == framework and not record["reason"],
@@ -171,24 +269,29 @@ def observed(root, folder, record, spec, argv, key):
         check(raw[-1].get("stopped") is False and all(row.get("source") != spec["path"] for row in raw),
               "stopped early or mutation touches test source")
         target = next(row for row in raw if row.get("name") == spec["test"])
-        return states, target.get("exception"), target.get("message")
+        origin = test_origin(root, module, record, spec["test"], target, folder/"data"/key/"project")
+        return states, target.get("exception"), target.get("message"), origin
     tree = ET.parse(source)
     node = list(tree.iter("testcase"))[list(states).index(spec["test"])]
     failures = [child for child in node if child.tag in ("failure", "error")]
     check(len(failures) <= 1, "ambiguous JUnit failure")
+    origin = test_origin(root, module, record, spec["test"], node, folder/"data"/key/"project")
+    check(origin != spec["path"], "mutation touches test source")
     if failures:
-        return states, failures[0].get("type"), failures[0].get("message")
-    return states, None, None
+        return states, failures[0].get("type"), failures[0].get("message"), origin
+    return states, None, None, origin
 
 
-def baseline(root, folder, record, spec, argv, key):
-    states, _, _ = observed(root, folder, record, spec, argv, key)
+def baseline(root, folder, record, spec, argv, key, module):
+    states, _, _, origin = observed(root, folder, record, spec, argv, key, module)
     check(record["exit_code"] == 0 and set(states.values()) == {"PASS"}, "control was not all green")
-    return states
+    return states, origin
 
 
-def detected(root, folder, record, spec, argv, key, expected):
-    statuses, error, message = observed(root, folder, record, spec, argv, key)
+def detected(root, folder, record, spec, argv, key, control, module):
+    expected, original = control
+    statuses, error, message, origin = observed(root, folder, record, spec, argv, key, module)
+    check(origin == original, "test source changed between control and variant")
     target = spec["test"]
     status = "FAIL" if spec["exception"].split(".")[-1] == "AssertionError" else "ERROR"
     check(record["exit_code"] == 1 and statuses == dict(expected, **{target: status}),
@@ -222,8 +325,8 @@ def verify_negative(root, path, candidate=None):
             key = row["control"]
             check(re.fullmatch("control-[0-9]+", key), "bad control reference")
             check(jobs == 1 or row["framework"] == "unittest", "parallel verification requires unittest")
-            states = baseline(root, folder, item["controls"][key], spec, item["argv"], key)
-            detected(root, folder, row, spec, item["argv"], f"variant-{index}", states)
+            original = baseline(root, folder, item["controls"][key], spec, item["argv"], key, item["module"])
+            detected(root, folder, row, spec, item["argv"], f"variant-{index}", original, item["module"])
         return item
     except (KeyError, TypeError, IndexError, AttributeError) as exc:
         raise ValueError("invalid negative receipt") from exc
@@ -288,12 +391,12 @@ def run(args, argv, batch, *, targets=None):
                    source_sha256=files[spec["path"]])
         try:
             check(original["log"], original["reason"])
-            states = baseline(root, folder, original, spec, argv, key)
+            control = baseline(root, folder, original, spec, argv, key, args.module)
             variant = change(root, files, spec)
             row["variant_sha256"] = digest(variant)
             key = f"variant-{index}"
             row.update(attempt(root, folder, files, argv, spec, key, args.timeout, variant))
-            detected(root, folder, row, spec, argv, key, states)
+            detected(root, folder, row, spec, argv, key, control, args.module)
             row["status"] = "DETECTED"
         except (OSError, ValueError) as exc:
             row["reason"] = str(exc)

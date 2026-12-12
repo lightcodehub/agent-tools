@@ -11,7 +11,7 @@ sh "$run" test_run.py --root "$project_root" --role validator --module outbox --
 
 | 项目命令 | 采集方式 |
 | --- | --- |
-| `python3 -B -m unittest …` | 同一解释器用 `-c` 调用 `unittest.main`，观察逐例及 `subTest` 事件，成功父方法不重复计数。保留 `events.jsonl` 与 `unittest.log`，日志方法数可小于实例数。 |
+| `python3 -B -m unittest …` | 同一解释器用 `-c` 调用 `unittest.main`，观察逐例及 `subTest` 事件，成功父方法不重复计数。保留 `events.jsonl` 与 `unittest.log`，日志方法数可小于实例数。事件的 `source` 标明测试类所在文件，子测试沿用父测试文件。跨模块同名实例须分别核对来源。 |
 | `pytest …` 或 `python3 -B -m pytest …` | 自动指定本轮 JUnit XML、缓存与临时目录，不另传 `--junitxml` 或 `--basetemp`。其他支持 JUnit 的命令可在其输出路径参数使用字面量 `{junit}`。 |
 | `go test -json -count=1 …` | 核对包和测试的结束事件，成功父级与子测试分开处理。 |
 | `dart test --reporter json …` 或 `flutter test --machine …` | 按事件 ID 关联，排除隐藏的成功事件，核对延迟错误和完成标志。 |

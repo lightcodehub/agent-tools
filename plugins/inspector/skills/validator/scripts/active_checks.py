@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 from change_review import method
+from case_locations import NUMBER, feature_title
 from review_context import compact
 from snapshot import file_sha, local, require_ignored
 
@@ -33,17 +34,25 @@ RULES = [(title, re.compile(pattern, re.I), question) for title, pattern, questi
 TAG = re.compile(r"^(R[0-9]+)(?=\s|[:：]|$)")
 
 
-def clauses(doc, headings):
+def clauses(doc, headings, owners):
     section = ""
     for start, _, *cells in doc["rows"]:
         # Omit link targets, Markdown punctuation and HTML. Retain visible code.
         text = " ".join("".join(n if isinstance(n, str) else n[1] if n[0] == "code_inline" else ""
                                 for n in values) for _, *values in cells)
-        heading = re.match(r"^(\d+(?:\.\d+)?)[.、]?\s+\S", text)
+        heading = NUMBER.match(text)
         if heading and start in headings and cells[0][0] is None:
             section = heading[1]
-        if section.split(".")[0] in ("2", "3", "7", "10") or section == "8.2":
-            yield start, text
+        if section in ("1.1", "1.2", "1.3"):
+            # Different rows may describe distinct providers or consumer obligations.
+            if cells[0][0] is not None:
+                yield start, text, (f"{section}@{start}",)
+        elif section == "8.4":
+            yield start, text, tuple("8.4/"+k for k in owners.get(start, ())) or ("8.4",)
+        elif section.startswith("3."):
+            yield start, text, (section,)
+        elif section.split(".")[0] in ("2", "3", "7", "10") or section == "8.2":
+            yield start, text, owners.get(start, ())
 
 
 def plan(inventory, patches):
@@ -52,18 +61,35 @@ def plan(inventory, patches):
         return {}
     risks = {}
     headings = defaultdict(set)
+    owners = defaultdict(dict)
     for group in inventory["groups"]:
+        name = "design-doc/"+group["file"]
         if group["kind"] == "章节":
-            headings["design-doc/"+group["file"]].update(row[1] for row in group["rows"])
+            headings[name].update(row[1] for row in group["rows"])
+        elif group["kind"] == "用例归属":
+            for _, line, *values in group["rows"]:
+                fields = dict(group["shared"])
+                fields.update(zip(group["columns"][2:], values))
+                owners[name][line] = tuple(dict.fromkeys(
+                    NUMBER.match(label)[1] for label in fields.get("reverse", ()) if feature_title(label)))
     for name, doc in sorted(inventory["rendered"].items()):
         if not re.fullmatch(r"design-doc/(?!external-service/)[^/]+/index\.md", name):
             continue
-        rows = list(clauses(doc, headings[name]))
+        rows = list(clauses(doc, headings[name], owners[name]))
         for title, pattern, question in RULES:
-            hits = [n for n, text in rows if pattern.search(text)]
-            if hits:
+            groups = defaultdict(list)
+            for n, text, scopes in rows:
+                if pattern.search(text):
+                    for scope in scopes or ("",):
+                        groups[scope].append(n)
+            if not groups:
+                continue
+            shared = groups.pop("", [])
+            # Repeated general wording is supporting context, not another fault.
+            for scope, hits in (groups or {"": []}).items():
                 risks[f"R{len(risks)+1}"] = dict(module=Path(name).parent.name, topic=title,
-                                                lines=hits, check=question)
+                    scope=scope, lines=sorted(set(shared + hits)), check=question,
+                    focus=hits[0] if hits else shared[0])
     return risks
 
 
@@ -73,14 +99,15 @@ def lines(risks):
                "标签以对应 R 号和空格开头。剩余项通过 risks 给出探针或例外依据。")
     for key, item in risks.items():
         refs = item["lines"]
-        positions = list(dict.fromkeys(refs[:2]+refs[-1:]))
-        yield f'{key} {compact(item["module"])}:{",".join(map(str, positions))} {item["topic"]} · {item["check"]}'
+        positions = list(dict.fromkeys([item["focus"], refs[0], refs[-1]]))
+        scope = " §"+item["scope"] if item["scope"] else ""
+        yield f'{key} {compact(item["module"])}:{",".join(map(str, positions))}{scope} {item["topic"]} · {item["check"]}'
 
 
 def resolve(root, folder, risks, proofs, normal, rows, positive):
     """Bind explicit reviewer assignments to checked evidence. Do not infer semantic coverage."""
     by_risk = {key: [] for key in risks}
-    examples, logs, faults = [], {}, {}
+    examples, logs, faults, observations = [], {}, {}, set()
     tests = {(r["module"], c["name"]) for r in normal for c in r["cases"] if c["status"] == "PASS"}
     for proof in proofs:
         for case in proof["results"]:
@@ -123,6 +150,10 @@ def resolve(root, folder, risks, proofs, normal, rows, positive):
                 raise ValueError(f"{key}: empty probe log")
             item["log"] = path.relative_to(root).as_posix()
             logs[item["log"]] = file_sha(path)
+            identity = logs[item["log"]], reason.strip()
+            if identity in observations:
+                raise ValueError(f"{key}: cite a distinct observation for each risk")
+            observations.add(identity)
         elif len(row) != 3 or kind not in ("blocked", "na"):
             raise ValueError(f"{key}: choose probe, blocked or na")
         by_risk[key].append(item)

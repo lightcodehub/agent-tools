@@ -76,6 +76,8 @@ class Runs(unittest.TestCase):
                          ["test_demo.Demo.test_color (label='red blue')",
                           "test_demo.Demo.test_color (label='green')", "test_demo.Demo.test_plain"])
         self.assertIn("Ran 2 tests", (self.root / item["log"]).read_text())
+        events = [json.loads(line) for line in (self.root/item["events"]).read_text().splitlines()]
+        self.assertEqual([row["source"] for row in events if "name" in row], ["tests/demo/unit/test_demo.py"]*3)
         self.assertTrue(datetime.fromisoformat(item["started_at"]).tzinfo)
         self.assertEqual(verify_receipt(self.root, self.path), item)
         with self.assertRaises(ValueError):
