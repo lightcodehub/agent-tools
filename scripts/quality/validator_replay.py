@@ -77,18 +77,23 @@ def replay(run, timeout):
         return check["format_ok"]
 
 
-def assess(run, result):
+def assess(run, result, baseline_replay=None):
     fingerprint = verify_source(run)
-    if not result.is_relative_to(bench.OUTPUT.resolve()) or verify_source(result) != fingerprint:
-        raise ValueError("unmatched replay snapshot")
+    baseline = baseline_replay or run
+    if result == baseline:
+        raise ValueError("need two distinct validator runs")
     rows = {}
-    for side, root in (("baseline", run), ("replay", result)):
+    streams = set()
+    for side, root in (("baseline", baseline), ("replay", result)):
+        original_call = side == "baseline" and baseline_replay is None
+        if not original_call and verify_source(root) != fingerprint:
+            raise ValueError("unmatched replay snapshot")
         folder = root/"validator"
         record, marks = flow.checked(folder, "validator")
-        if side == "replay" and (record["input_sha256"] != fingerprint or record["model"] != bench.MODEL
-                                 or record["effort"] != "high"):
+        if not original_call and (record["input_sha256"] != fingerprint or record["model"] != bench.MODEL
+                                  or record["effort"] != "high"):
             raise ValueError("replay inputs or model changed")
-        if side == "baseline":
+        if original_call:
             original = bench.read(run/"delivery.json")
             if (original["model"] != bench.MODEL or original["effort"] != "high"
                     or record != original["deliveries"]["outbox"]["calls"][-1]
@@ -97,6 +102,12 @@ def assess(run, result):
         with (folder/"events.jsonl").open(encoding="utf-8") as stream:
             if record["usage"] != bench.telemetry(stream):
                 raise ValueError("recorded usage differs from CLI events")
+            stream.seek(0)
+            first = json.loads(stream.readline())
+            thread = first.get("thread_id")
+            if first.get("type") != "thread.started" or not thread or thread in streams:
+                raise ValueError("missing or repeated CLI session")
+            streams.add(thread)
         check = flow.artifact_check(folder/"project", "validator")
         marks.insert(2, check["format_ok"])
         passed = False if False in marks else (None if None in marks else True)
@@ -113,8 +124,11 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--codex", action="store_true")
     mode.add_argument("--score", type=Path)
+    parser.add_argument("--baseline-replay", type=Path, help="compare with a prior replay of the same input")
     parser.add_argument("--timeout", type=int, default=1200)
     args = parser.parse_args()
+    if args.baseline_replay and not args.score:
+        parser.error("--baseline-replay requires --score")
     if not 1 <= args.timeout <= 3600:
         parser.error("expected 1..3600 seconds")
     run = args.from_run.resolve()
@@ -122,9 +136,9 @@ def main():
         if args.codex:
             return int(not replay(run, args.timeout))
         if args.score:
-            rows = assess(run, args.score.resolve())
+            rows = assess(run, args.score.resolve(), args.baseline_replay.resolve() if args.baseline_replay else None)
             print(json.dumps(rows, ensure_ascii=False, indent=2))
-            return 0 if rows["replay"]["passed"] else 1
+            return 0 if rows["replay"]["passed"] and rows["baseline"]["passed"] else 1
         print(verify_source(run))
         return 0
     except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as exc:

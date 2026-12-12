@@ -142,6 +142,46 @@ class Acceptance(unittest.TestCase):
 
 
 class Replay(unittest.TestCase):
+    def test_compare_two_replays_requires_matching_input_and_separate_sessions(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source, old, new = (root/name for name in ("source", "previous", "current"))
+            records = {}
+            for folder, tokens in ((old, 40), (new, 30)):
+                usage = dict(input_tokens=tokens, cached_input_tokens=20, output_tokens=3)
+                events = [dict(type="thread.started", thread_id=folder.name),
+                          dict(type="turn.completed", usage=usage)]
+                write(folder/"validator/events.jsonl", "".join(json.dumps(row)+"\n" for row in events))
+                records[folder] = dict(input_sha256="same", model=replay.bench.MODEL, effort="high",
+                                       skill_sha256=folder.name, usage=dict(usage, tools={}), elapsed=1)
+
+            def checked(folder, stage):
+                return records[folder.parent], [True, True, True]
+
+            with patch.object(replay, "verify_source", return_value="same") as verify, \
+                    patch.object(replay.flow, "checked", checked), \
+                    patch.object(replay.flow, "artifact_check", return_value=dict(format_ok=True)):
+                result = replay.assess(source, new, old)
+                self.assertTrue(result["baseline"]["passed"] and result["replay"]["passed"])
+                self.assertEqual(result["change_percent"]["uncached_input_tokens"], -50)
+                with self.assertRaisesRegex(ValueError, "distinct"):
+                    replay.assess(source, new, new)
+                verify.side_effect = lambda folder: "different" if folder == old else "same"
+                with self.assertRaisesRegex(ValueError, "snapshot"):
+                    replay.assess(source, new, old)
+                verify.side_effect = None
+                records[old]["effort"] = "low"
+                with self.assertRaisesRegex(ValueError, "model"):
+                    replay.assess(source, new, old)
+                records[old]["effort"] = "high"
+                path = old/"validator/events.jsonl"
+                path.write_text(path.read_text().replace("previous", "current"))
+                with self.assertRaisesRegex(ValueError, "session"):
+                    replay.assess(source, new, old)
+                records[old]["usage"]["input_tokens"] += 1
+                with self.assertRaisesRegex(ValueError, "usage"):
+                    replay.assess(source, new, old)
+
     def test_no_leaked_prior_solution(self):
         with TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()

@@ -50,8 +50,9 @@ flowchart TB
 | 设计 | [项目盘点](shared/references/preflight.md) | 只读识别技术栈、测试入口与变更范围，按影响选择核查深度。设计检查列出需反查的契约与候选用例。 |
 | 开发 | [测试执行](shared/references/test-run.md) | 使用项目命令采集实例、原始日志、时间及候选指纹。空跑、失败、跳过及无法解析分别保留。 |
 | 自测交付 | [交接索引](shared/references/handoff.md) | 预检工作树、文档、测试与证据。核实原始要求、验收条件和实际实例的缺口。 |
-| 独立验收 | [合并审查](plugins/inspector/skills/validator/references/contract-review.md#取证步骤) | inspector 独自生成设计清单，核实实现、调用和断言。可复用解析缓存，最终对账重新提取。 |
-| 报告 | [报告草稿](plugins/inspector/skills/validator/references/report-draft.md) | 仅用 validator 自己的实跑回执整理表格。独立判定后核查正式成稿，工具不直接覆盖它。 |
+| 独立验收 | [整体工作树首验](plugins/inspector/skills/validator/references/verify.md) | 一次读齐差异、设计项与渲染结果。验收人独立核对调用和断言，分项审查或复验可用[协调器](plugins/inspector/skills/validator/references/coordinator.md)。 |
+| 负向验证 | [受控对照](plugins/inspector/skills/validator/references/negative.md) | 在隔离副本分别验证原版和指定错误，核实命中的测试、异常与信号，随后独立执行正常回归。 |
+| 报告 | [报告草稿](plugins/inspector/skills/validator/references/report-draft.md) | 根据验收人提交的判断、证据和独立实跑回执生成报告正文。核准后写回并联检，工具不自动覆盖正式报告。 |
 
 多次尝试保留在不同的运行目录，按约定清理。脚本能标出证据不一致和待核范围，真实行为、需求语义及是否授权由相应角色核实。暂存、指定提交或 PR 请对其实际快照运行，工作树证据不能替代另一份候选。
 

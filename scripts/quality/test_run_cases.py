@@ -15,7 +15,7 @@ TOOLS = Path(__file__).resolve().parents[2] / "shared/scripts"
 sys.path.insert(0, str(TOOLS))
 from snapshot import verify_receipt
 from test_results import parse
-from test_run import prepare, signal_group
+from test_run import execute, prepare, signal_group
 
 
 UNIT = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests/demo/unit", "-v"]
@@ -121,7 +121,8 @@ class Runs(unittest.TestCase):
         item = self.cli(command=["no-agent-tools-test-executable"], code=1)
         self.assertEqual((item["status"], item["exit_code"]), ("NOT_RUN", None))
         item = self.cli("--timeout", "1", command=[sys.executable, "-c", "import time; time.sleep(60)"], code=1)
-        self.assertEqual((item["status"], item["reason"]), ("ERROR", "timeout"))
+        self.assertEqual(item["status"], "ERROR")
+        self.assertIn(item["reason"], {"timeout", "timeout, group cleanup unconfirmed"})
 
     def test_invalid_paths_and_missing_command(self):
         self.cli(command=[], code=2)
@@ -193,6 +194,19 @@ class Worker(unittest.TestCase):
         self.assertIn("left running processes", item["reason"])
         time.sleep(max(0, 2.25 - (time.monotonic() - start)))
         self.assertFalse((self.root / "build/late").exists())
+
+    @unittest.skipUnless(os.name == "posix", "private process groups require POSIX")
+    def test_timeout_reaps_child_when_group_signal_is_denied(self):
+        with patch("subprocess.Popen") as launch, patch("os.killpg", side_effect=PermissionError):
+            child = launch.return_value
+            child.pid = os.getpgrp() + 2
+            child.returncode = None
+            child.wait.side_effect = (subprocess.TimeoutExpired("test", 1), -9)
+            child.poll.return_value = None
+            code, reason = execute(["test"], self.root, self.env, subprocess.DEVNULL, 1)
+            self.assertEqual((code, reason), (-9, "timeout, group cleanup unconfirmed"))
+            child.kill.assert_called_once_with()
+            self.assertEqual(child.wait.call_count, 2)
 
     @unittest.skipUnless(os.name == "posix", "private process groups require POSIX")
     def test_never_signal_runner_or_reused_group(self):

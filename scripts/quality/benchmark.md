@@ -184,6 +184,7 @@
 ```sh
 "$AGENT_TOOLS_PYTHON" -B scripts/quality/validator_replay.py --from-run "$source" --codex --timeout 3600
 "$AGENT_TOOLS_PYTHON" -B scripts/quality/validator_replay.py --from-run "$source" --score "$replay"
+"$AGENT_TOOLS_PYTHON" -B scripts/quality/validator_replay.py --from-run "$source" --score "$replay" --baseline-replay "$previous"
 ```
 
-最后一条离线复核两次的项目指纹、独立报告和 CLI 用量，输出验收阶段的配对变化。通过才退出 0，未通过或待核返回 1，输入或运行错误返回 2。单次复测无法代表整条链路的新首验率，比较时保留中断及受限情况。
+`--score` 离线复核两次的项目指纹、独立报告和 CLI 用量，默认对比原三阶段试验的验收。已迭代多版时，用 `--baseline-replay` 指定同一开发快照的上次复测目录。两次必须是不同会话，分别核对模型、推理强度、原始事件和证据。两侧通过才退出 0，未通过或待核返回 1，输入或运行错误返回 2。单次复测无法代表整条链路的新首验率，比较时保留中断及受限情况。

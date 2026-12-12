@@ -115,7 +115,7 @@ def decisions(body, plan):
     return proposed
 
 
-def page(plan, contents, ledger, start, wide=False):
+def page(plan, contents, ledger, start, wide=False, *, all_pending=False):
     """Return whole units. A larger batch can be read across multiple pages."""
     pending = set(ledger["missing"])
     result, used = {}, 0
@@ -126,7 +126,8 @@ def page(plan, contents, ledger, start, wide=False):
             if start and unit["id"] != start:
                 continue
             start = None
-            if used and (used + unit["bytes"] > (32000 if wide else 18000) or len(result) >= 3 and batch["id"] not in result):
+            if not all_pending and used and (used + unit["bytes"] > (32000 if wide else 18000)
+                                             or len(result) >= 3 and batch["id"] not in result):
                 return result, unit["id"]
             result.setdefault(batch["id"], []).append(dict(
                 id=unit["id"], path=unit["path"], status=unit["status"], offset=unit["offset"],
@@ -154,9 +155,10 @@ def check_artifacts(folder):
         raise ValueError(f"temporary probe in artifacts: {misplaced}; move it to this run's data/ or use stdin")
 
 
-def coordinate(args, root):
+def coordinate(args, root, *, payload=None, all_pending=False, verify_before_publish=None):
     writing = args.action in ("reconcile", "finalize")
-    payload = json.load(sys.stdin, object_pairs_hook=unique) if writing else None
+    if writing and payload is None:
+        payload = json.load(sys.stdin, object_pairs_hook=unique)
     path, state, folder, result, plan, contents, old, snapshot, inherited = open_session(args, root)
     inputs = plan, folder, old, snapshot, inherited
     if writing:
@@ -178,6 +180,8 @@ def coordinate(args, root):
         ledger = reconcile(*inputs, proposed=proposed, integration=integration)
         if integration is not None and ledger["missing"]:
             raise ValueError(f"missing batches: {ledger['missing']}")
+        if verify_before_publish is not None:
+            verify_before_publish(ledger)
         if output_path(root, result).exists() or output_path(root, folder) != folder:
             raise ValueError("review output changed")
         if state["receipt_id"] != [folder.stat().st_dev, folder.stat().st_ino]:
@@ -216,7 +220,7 @@ def coordinate(args, root):
             message["not_in_index"] = version["not_in_index"]
     if ledger["missing"]:
         message["page"], more = page(plan, contents, ledger, getattr(args, "start", None),
-                                     getattr(args, "wide", False))
+                                     getattr(args, "wide", False), all_pending=all_pending)
         if more:
             message.update(next="next", from_unit=more, continue_with=["next", message["state"], "--from-unit", more])
         else:
@@ -224,7 +228,7 @@ def coordinate(args, root):
     return message, 0
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     init = actions.add_parser("prepare")
@@ -255,7 +259,7 @@ def main():
     report.add_argument("--also", action="append", default=[], help="also render an updated design with --proof")
     for action in actions.choices.values():
         action.add_argument("--root", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         root = args.root or Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().rstrip("\n"))
         root = root.resolve(strict=True)

@@ -1,0 +1,303 @@
+"""Compare explicit one-edit fault variants with the same tests in fresh project copies."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import sys
+import uuid
+import xml.etree.ElementTree as ET
+
+from delivery import check, digest
+from snapshot import file_sha, git, local, project, require_ignored, snapshot
+from test_results import events, parse
+from test_run import OBSERVER, execute, now, prepare
+
+
+# Extend the ordinary unittest observer without parsing traceback or console text.
+# Keep the exception attached to the exact (possibly parameterized) test event.
+DIAGNOSTICS = r"""
+class Diagnostic(Observed):
+    error = None
+
+    def addSubTest(self, test, subtest, err):
+        self.error = err
+        super().addSubTest(test, subtest, err)
+
+    def addFailure(self, test, err):
+        self.error = err
+        super().addFailure(test, err)
+
+    def addError(self, test, err):
+        self.error = err
+        super().addError(test, err)
+
+    def record(self, test, status):
+        global count
+        owner = getattr(test, 'test_case', test)
+        module = sys.modules.get(type(owner).__module__)
+        source = os.path.relpath(getattr(module, '__file__', '') or '.')
+        row = dict(name=test.id(), status=status, source=source)
+        if self.error and status in ('FAIL', 'ERROR'):
+            cls, value, _ = self.error
+            prefix = '' if cls.__module__ == 'builtins' else cls.__module__ + '.'
+            row.update(exception=prefix + cls.__qualname__, message=str(value))
+        self.error = None
+        print(json.dumps(row), file=stream, flush=True)
+        count += 1
+
+Runner.resultclass = Diagnostic
+"""
+TRACE = OBSERVER.replace("unittest.main(", DIAGNOSTICS + "\nunittest.main(")
+FIELDS = ("label", "path", "old", "new", "test", "signal", "exception")
+
+
+def specification(item):
+    if isinstance(item, list) and len(item) in (6, 7):
+        item = dict(zip(FIELDS, item))
+    check(isinstance(item, dict) and set(FIELDS[:-1]) <= item.keys() <= set(FIELDS),
+          "expected label, path, old, new, test, signal and optional exception")
+    item = dict(item, exception=item.get("exception", "AssertionError"))
+    check(all(isinstance(v, str) and (v.strip() or k == "new") for k, v in item.items())
+          and item["old"] != item["new"] and re.fullmatch(r"[\w.]+", item["exception"]),
+          "need nonempty fields and a real text change")
+    path = Path(item["path"])
+    check(not path.is_absolute() and path.as_posix() == item["path"] and path.suffix
+          and not any(p.startswith(".") or re.search(
+              r"(?i)(?:^|[_.-])(?:tests?|specs?|__tests__|fixtures?|conftest|build|design-doc)(?:$|[_.-])"
+              r"|(?:Tests?|Spec)\.", p) for p in path.parts), "need a production source path")
+    return item
+
+
+def inputs(root):
+    names = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    files = {}
+    for name in set(names.split(b"\0")) - {b""}:
+        relative = os.fsdecode(name)
+        if relative == "tests/test-report.md":
+            continue
+        source = local(root, relative)
+        if source.exists():
+            check(source.is_file() and source.relative_to(root).parts[0].lower() != "build",
+                  "need a candidate without build inputs or links")
+            files[relative] = file_sha(source)
+    return files
+
+
+def change(root, files, spec):
+    path = spec["path"]
+    check(path in files, "source is not a candidate input")
+    raw = local(root, path).read_bytes()
+    text = raw.decode("utf-8")
+    old = spec["old"]
+    check(not re.search(r"(?m)^\s*(?:class .*\bTestCase\b|(?:async )?def test_|@Test\b|"
+                        r"(?:it|test|describe)\s*\()", text), "test source cannot be mutated")
+    check(text.find(old) >= 0 and text.find(old) == text.rfind(old), "need exactly one literal match")
+    return text.replace(old, spec["new"], 1).encode("utf-8")
+
+
+def command_for(argv, spec, folder, data):
+    args = list(argv)
+    if "{test}" in args:
+        index = args.index("{test}")
+        check(args.count("{test}") == 1 and index > 0 and args[index-1] == "-k"
+              and re.fullmatch(r"[\w.]+", spec["test"]), "use -k {test} with a qualified method name")
+        args[index] = spec["test"]
+    framework, command, source = prepare(args, folder, data, folder / "junit.xml")
+    check(framework in {"unittest", "junit"}, "need unittest or typed JUnit XML")
+    check("{test}" not in argv or framework == "unittest", "-k {test} needs unittest")
+    if framework == "unittest":
+        command[command.index(OBSERVER)] = TRACE
+    return args, framework, command, source
+
+
+def attempt(root, folder, files, argv, spec, key, timeout, replacement=None):
+    artifacts = local(root, folder / "artifacts" / key)
+    data = local(root, folder / "data" / key)
+    work = data / "project"
+    log = artifacts / "test.log"
+    args, framework, command, source = command_for(argv, spec, artifacts, data)
+    artifacts.mkdir()
+    data.mkdir()
+    try:
+        for name in files:
+            dst = work / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(local(root, name), dst)
+        expected = files.copy()
+        if replacement is not None:
+            target = work / spec["path"]
+            target.write_bytes(replacement)
+            expected[spec["path"]] = digest(replacement)
+
+        def intact():
+            return all(file_sha(local(work, name)) == value for name, value in expected.items())
+
+        check(intact(), "copy differs from selected candidate")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PYTHONPATH", "PYTHONHOME"))}
+        env.update(TEST_RUN_ID=folder.name, TEST_DATA=str(data), TEST_ARTIFACTS=str(artifacts),
+                   GIT_CEILING_DIRECTORIES=str(data), PWD=str(work), TMPDIR=str(data),
+                   PYTHONDONTWRITEBYTECODE="1", PYTHONPYCACHEPREFIX=str(data / "pycache"))
+        with log.open("xb") as stream:
+            code, reason = execute(command, work, env, stream, timeout)
+        if not reason and not intact():
+            reason = "test changed copied inputs"
+        result = dict(argv=args, framework=framework, exit_code=code, reason=reason,
+                      log=log.relative_to(root).as_posix(), log_sha256=file_sha(local(root, log)),
+                      events=source.relative_to(root).as_posix(),
+                      events_sha256=file_sha(local(root, source)) if source.is_file() else None)
+        return result
+    finally:
+        shutil.rmtree(local(root, data))
+
+
+def observed(root, folder, record, spec, argv, key):
+    artifacts = folder / "artifacts" / key
+    args, framework, _, source = command_for(argv, spec, artifacts, folder / "data" / key)
+    check(record["argv"] == args and record["framework"] == framework and not record["reason"],
+          record["reason"] or "different command")
+    for field, path in [("log", artifacts / "test.log"), ("events", source)]:
+        check(local(root, record[field]) == path and path.stat().st_size
+              and file_sha(path) == record[field + "_sha256"], "missing or changed " + field)
+    rows = parse(framework, source, {})
+    states = {row["name"]: row["status"] for row in rows}
+    check(len(states) == len(rows) and spec["test"] in states, "missing or duplicate test instance")
+    if framework == "unittest":
+        raw = list(events(source))
+        check(raw[-1].get("stopped") is False and all(row.get("source") != spec["path"] for row in raw),
+              "stopped early or mutation touches test source")
+        target = next(row for row in raw if row.get("name") == spec["test"])
+        return states, target.get("exception"), target.get("message")
+    tree = ET.parse(source)
+    node = list(tree.iter("testcase"))[list(states).index(spec["test"])]
+    failures = [child for child in node if child.tag in ("failure", "error")]
+    check(len(failures) <= 1, "ambiguous JUnit failure")
+    if failures:
+        return states, failures[0].get("type"), failures[0].get("message")
+    return states, None, None
+
+
+def baseline(root, folder, record, spec, argv, key):
+    states, _, _ = observed(root, folder, record, spec, argv, key)
+    check(record["exit_code"] == 0 and set(states.values()) == {"PASS"}, "control was not all green")
+    return states
+
+
+def detected(root, folder, record, spec, argv, key, expected):
+    statuses, error, message = observed(root, folder, record, spec, argv, key)
+    target = spec["test"]
+    status = "FAIL" if spec["exception"].split(".")[-1] == "AssertionError" else "ERROR"
+    check(record["exit_code"] == 1 and statuses == dict(expected, **{target: status}),
+          "expected only target to fail, with unchanged test inventory and exit 1")
+    check(error == spec["exception"] and isinstance(message, str) and spec["signal"] in message,
+          "target exception or message differs")
+
+
+def verify_negative(root, path, candidate=None):
+    """Re-evaluate both arms from bound events before citing a detected fault."""
+    root = project(root)
+    path = local(root, path)
+    require_ignored(root, path)
+    item = json.loads(path.read_text(encoding="utf-8"))
+    folder = path.parent.parent
+    try:
+        check(path == root / "build/tests/runs" / item["run_id"] / "artifacts/negative.json"
+              and item["run_id"] == folder.name and item["receipt"] == path.relative_to(root).as_posix()
+              and item["schema"] == 1 and item["phase"] == "negative" and item["role"] == "validator"
+              and item["status"] == "DETECTED" and item["results"]
+              and item["candidate"] == (candidate or snapshot(root)), "invalid or stale negative receipt")
+        check(item["sha256"] == digest({k: v for k, v in item.items() if k != "sha256"}),
+              "changed negative receipt")
+        files = inputs(root)
+        for index, row in enumerate(item["results"]):
+            spec = specification({key: row[key] for key in FIELDS})
+            check(row["status"] == "DETECTED" and row["source_sha256"] == files[spec["path"]]
+                  and row["variant_sha256"] == digest(change(root, files, spec)), "invalid variant")
+            key = row["control"]
+            check(re.fullmatch("control-[0-9]+", key), "bad control reference")
+            states = baseline(root, folder, item["controls"][key], spec, item["argv"], key)
+            detected(root, folder, row, spec, item["argv"], f"variant-{index}", states)
+        return item
+    except (KeyError, TypeError, IndexError, AttributeError) as exc:
+        raise ValueError("invalid negative receipt") from exc
+
+
+def run(args, argv, batch):
+    root = project(args.root)
+    check(isinstance(batch, list) and batch, "need a nonempty JSON array on stdin")
+    specs = [specification(entry) for entry in batch]
+    check(len({s["label"] for s in specs}) == len(specs), "duplicate label")
+    check(argv and Path(argv[0]).stem.lower() not in {"sh", "bash", "zsh", "cmd", "powershell", "pwsh"}
+          and all(not re.search(r"(?:^|=)(?:/|[A-Za-z]:)|(?:^|[/=])\.\.(?:/|$)|\\", a)
+                  and a not in {"-c", "--eval", "--log-file", "--output"} for a in argv[1:]),
+          "use an authorized test argv with project-relative inputs only")
+    candidate = snapshot(root)
+    files = inputs(root)
+    folder = root / "build/tests/runs" / str(uuid.uuid4())
+    receipt = folder / "artifacts/negative.json"
+    data = folder / "data"
+    for spec in specs:
+        change(root, files, spec)
+        command_for(argv, spec, receipt.parent, data)
+    for path in (receipt, receipt.parent, data):
+        require_ignored(root, path)
+    folder.mkdir(mode=0o700, parents=True)
+    receipt.parent.mkdir()
+    data.mkdir()
+    results, controls, cache = [], {}, {}
+    started = now()
+    try:
+        for index, spec in enumerate(specs):
+            variant = change(root, files, spec)
+            row = dict(spec, status="INVALID", log=None, exit_code=None,
+                       source_sha256=files[spec["path"]], variant_sha256=digest(variant))
+            results.append(row)
+            try:
+                selected = tuple(command_for(argv, spec, receipt.parent, data)[0])
+                if selected not in cache:
+                    key = f"control-{index}"
+                    controls[key] = attempt(root, folder, files, argv, spec, key, args.timeout)
+                    cache[selected] = key
+                key = row["control"] = cache[selected]
+                row.update(log=controls[key]["log"], exit_code=controls[key]["exit_code"])
+                states = baseline(root, folder, controls[key], spec, argv, key)
+                key = f"variant-{index}"
+                row.update(attempt(root, folder, files, argv, spec, key, args.timeout, variant))
+                detected(root, folder, row, spec, argv, key, states)
+                row["status"] = "DETECTED"
+            except (OSError, ValueError) as exc:
+                row["reason"] = str(exc)
+    finally:
+        shutil.rmtree(local(root, data))
+    check(snapshot(root) == candidate, "candidate changed during negative verification")
+    status = "DETECTED" if all(r["status"] == "DETECTED" for r in results) else "INVALID"
+    item = dict(schema=1, role="validator", phase="negative", module=args.module, command=shlex.join(argv),
+                argv=argv, started_at=started, ended_at=now(), candidate=candidate, run_id=folder.name,
+                receipt=receipt.relative_to(root).as_posix(), status=status, results=results, controls=controls)
+    item["sha256"] = digest(item)
+    require_ignored(root, receipt)
+    with receipt.open("x", encoding="utf-8") as stream:
+        json.dump(item, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+    summary = {k: item[k] for k in ("run_id", "candidate", "receipt", "status")}
+    fields = ("label", "test", "exception", "signal", "status", "log", "reason")
+    summary["results"] = [{k: row[k] for k in fields} for row in results]
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0 if status == "DETECTED" else 1
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    parser = argparse.ArgumentParser(description=__doc__, usage="%(prog)s negative [options] -- COMMAND [ARG ...]")
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--module", required=True)
+    parser.add_argument("--timeout", type=int, default=60)
+    split = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:split])
+    if not argv[split+1:] or args.timeout <= 0 or not re.fullmatch(r"\w+(?:[.-]\w+)*", args.module):
+        parser.error("need module, positive timeout and explicit -- COMMAND [ARG ...]")
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    return run(args, argv[split+1:], json.load(sys.stdin))

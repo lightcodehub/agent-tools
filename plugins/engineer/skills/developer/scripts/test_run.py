@@ -168,10 +168,17 @@ def execute(argv, root, env, stream, timeout, stderr=subprocess.STDOUT):
     except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
         reason = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "interrupted"
     if os.name == "posix":
-        if reason or signal_group(child, 0):
-            reason = reason or "test left running processes"
-            if not stop_group(child):
-                reason += ", group cleanup unconfirmed"
+        try:
+            if reason or signal_group(child, 0):
+                reason = reason or "test left running processes"
+                if not stop_group(child):
+                    reason += ", group cleanup unconfirmed"
+        except PermissionError:
+            # Some restricted hosts allow signalling only our direct child.
+            # Reap it, but never claim to have verified cleanup of its descendants.
+            reason = (reason or "test process group inaccessible") + ", group cleanup unconfirmed"
+            if child.poll() is None:
+                child.kill()
     elif reason:
         child.kill()
     return child.wait(), reason
