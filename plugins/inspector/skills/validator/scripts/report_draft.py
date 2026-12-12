@@ -9,7 +9,8 @@ import re
 import subprocess
 from urllib.parse import quote
 
-from coverage_map import inventory, match_cases
+from case_refs import citations
+from coverage_map import inventory, match_cases, stated_ids
 from delivery import digest
 from read_section import sections as design_sections
 from table_headers import displayed, parse_markdown
@@ -370,7 +371,22 @@ def read_facts(root, facts, groups, definitions):
     return dict(facts, diagnostics=diagnostics)
 
 
-def acceptance_rows(root, criteria, decisions, observed):
+def criterion_cases(method, definitions):
+    """Resolve §10's rendered references without altering the developer's handoff inventory."""
+    result = set()
+    for cell in parse_markdown(method) or ():
+        if cell.type != "inline":
+            continue
+        # A range can span two separate code or link nodes. Ignore IDs in commands and URLs.
+        for prefix, first, other, last, _ in citations(cell, [], 1):
+            if other is None:
+                result.add(prefix + first)
+            else:
+                result.update(stated_ids(f"{prefix}{first} 至 {other}{last}", definitions))
+    return sorted(result)
+
+
+def acceptance_rows(root, criteria, decisions, observed, definitions):
     """Associate explicit decisions with real §10 rows. Neither design status nor a test supplies a verdict."""
     grouped = defaultdict(list)
     for location, item in criteria.items():
@@ -403,11 +419,12 @@ def acceptance_rows(root, criteria, decisions, observed):
             if entry and (result not in DECISIONS or (result == "PASS" and len(entry) == 4)):
                 raise ValueError(f"invalid decision for {path}:{line}")
             title = literal(scenario_text(item["request"]))
+            cases = criterion_cases(item["method"], definitions)
             evidence = [literal(key) + " " + "、".join(sorted(observed.get(key) or [TODO]))
-                        for key in item["cases"]]
+                        for key in cases]
             if len(entry) > 1:
                 evidence.append(entry[1])
-            elif result == "PASS" and any(observed.get(key) != {"PASS"} for key in item["cases"]):
+            elif result == "PASS" and any(observed.get(key) != {"PASS"} for key in cases):
                 evidence.append(TODO)
             gaps = ["无", "—"] if result == "PASS" else entry[2:] or [TODO, TODO]
             yield [f"[{title}](../{path}#{head['anchor']})", "，".join(evidence) or TODO, result, *gaps]
@@ -467,10 +484,12 @@ def draft(root, ut, it=(), mapping=None, no_it=False, output=None, facts=None, *
                   本次实施范围=fields.get("本次实施范围", TODO))
     target = "见 A.0" if no_it else "见 A.0、B.0"
     decision = fields.get("技术验收", "待核，须独立判定")
+    scope = common["本次实施范围"].rstrip()
+    separator = "" if scope.endswith(tuple("。！？.!?，,；;")) else "，"
     fields.update(common, 执行时间与环境=execution(runs)+"，"+target, 项目根目录=literal(root)+"，经 Git 根目录核对",
                   测试命令与耗时=target, 单元状态=status(groups["UT"], "UT" in complete),
                   集成状态="不适用" if no_it else status(groups["IT"], "IT" in complete),
-                  技术验收=decision, 技术验收结论=f"{decision}，{common['本次实施范围']}，版本见报告信息。")
+                  技术验收=decision, 技术验收结论=f"{decision}，{scope}{separator}版本见报告信息。")
     fields["本轮 run-id"] = "、".join(literal(r["run_id"]) for r in runs)
     fields["产物位置"] = "、".join(literal(f"build/tests/runs/{r['run_id']}/artifacts/") for r in runs)
     fields.setdefault("数据位置", "、".join(literal(f"build/tests/runs/{r['run_id']}/data/") for r in runs))
@@ -481,7 +500,7 @@ def draft(root, ut, it=(), mapping=None, no_it=False, output=None, facts=None, *
     for key, column, width in (("history", "类别", 5), ("issues", "问题", 6)):
         rows = facts.get(key, [[TODO]*width]) or [["无"]+["—"]*(width-1)]
         tail = table(tail, column, rows)
-    rows = list(acceptance_rows(root, criteria, facts.get("criteria", {}), observed))
+    rows = list(acceptance_rows(root, criteria, facts.get("criteria", {}), observed, definitions))
     if require_pass and (decision != "PASS" or set(groups) != complete or
                          any(status(items, True) != "PASS" for items in groups.values()) or
                          not rows or any(row[2] != "PASS" for row in rows)):

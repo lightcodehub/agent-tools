@@ -54,9 +54,65 @@ class Verify(unittest.TestCase):
                     counterexamples=[["错误总数", "断言失败", "checked", "test_total 检出"]],
                     decisions=[[ids, "符合", "核对订单金额", "测试导入与断言"]], report=self.facts)
 
+    def update_status(self):
+        design = self.root/"design-doc/订单/index.md"
+        text = design.read_text()
+        before, section = text.split("## 9. ", 1)
+        plan, acceptance = section.split("## 10. ", 1)
+        before = before.replace("模块状态: ⏳ 待实现", "模块状态: ✅ 已完成")
+        before = before.replace("⏳ 待实现", "✅ 已完成 (自测日期未知)")
+        acceptance = acceptance.replace("⏳ 待实现", "✅ 已完成")
+        design.write_text(before + "## 9. " + plan + "## 10. " + acceptance)
+        return design
+
+    def test_preview_is_bound_and_shows_changes_even_without_also(self):
+        first, count = self.start()
+        context = first + "".join(self.cli("read", self.session, str(i)) for i in range(2, count+1))
+        self.assertIn("H1 ", context)
+        normal = json.loads(self.cli("test", *COMMAND))
+        body = self.submission(context)
+        body["report"]["history"] = [[1, "先前验证", "应通过，仅核实历史"]]
+        submit = [*self.finish, "--readback", "--ut", normal["receipt"], "--no-negative", "本夹具仅演练状态回写"]
+        text = self.cli(*submit, data=body)
+        self.assertIn('"tracked_build":{"count":0}', context)
+        self.assertIn("先前验证", text)
+        self.assertIn("⟨=订单-UT-001⟩", text)
+        args = ["check", self.session, "--since", text.split()[-1]]
+        self.report.write_bytes((self.folder/"report-draft.md").read_bytes())
+        self.cli(*args[:-1], "stale", code=2)
+        missing = self.cli(*args, code=1)
+        self.assertEqual(len(json.loads(missing.splitlines()[0])["status_gaps"]), 3)
+        design = self.update_status()
+        checked = self.cli(*args)
+        self.assertNotIn("先前验证", checked)
+        self.assertIn("模块状态: ✅ 已完成", checked)
+        self.assertIn('"shown":0', checked)
+        self.assertEqual(json.loads(checked.splitlines()[0])["changed_designs"], ["design-doc/订单/index.md"])
+        self.report.write_text(self.report.read_text().replace("先前验证", "核实历史回执"))
+        self.assertIn("核实历史回执", self.cli(*args))
+        # Keep the initial assessment in place even if a caller tries to move the draft
+        # and submission out of the way to regenerate them after a wording correction.
+        files = [self.folder/name for name in ("submission.json", "report-draft.md")]
+        for file in files:
+            file.rename(file.with_suffix(".bak"))
+        self.assertIn("本轮已完成对账", self.cli(*submit, data=body, code=2))
+        for file in files:
+            file.with_suffix(".bak").rename(file)
+        receipt = self.folder/"receipts/integration.json"
+        saved = receipt.read_bytes()
+        receipt.write_text("{}")
+        self.assertIn("evidence changed", self.cli(*args, code=2))
+        receipt.write_bytes(saved)
+        original = design.read_text()
+        design.write_text(original.replace("实施时间: —", "实施时间: 2026-12-02"))
+        self.assertIn("implementation date", self.cli(*args, code=2))
+        design.write_text(original)
+        (self.root/self.prior).write_text("{}")
+        self.cli(*args, code=2)
+
     def test_complete_independent_run_and_bound_evidence(self):
         self.project.write("notes.txt", "long line " * 1700)
-        self.project.write("skills/orders/SKILL.md", "# 接入说明\n\n使用 `total`。\n")
+        self.project.write("skills/orders/SKILL.md", "# 接入说明\n\n使用 `orders.total`。\n")
         self.project.write("build/ignored.md", "内部草稿")
         first, count = self.start()
         self.assertGreater(count, 1)
@@ -85,6 +141,7 @@ class Verify(unittest.TestCase):
         self.assertIn("错误总数", draft)
         self.assertIn(normal["run_id"], draft)
         self.report.write_text(draft, encoding="utf-8")
+        self.update_status()
         checked = self.cli("check", self.session, "--also", "design-doc/订单/index.md")
         self.assertTrue(json.loads(checked.splitlines()[0])["format_ok"])
         note = "skills/orders/SKILL.md"
@@ -92,10 +149,10 @@ class Verify(unittest.TestCase):
         header = json.loads(checked.splitlines()[0])
         self.assertEqual(header["readback_only"], [note])
         self.assertNotIn(note, header["documents"])
-        self.assertEqual(checked.count("⟨=total⟩"), 1)
+        self.assertEqual(checked.count("⟨=orders.total⟩"), 1)
         for invalid in ("notes.txt", "build/ignored.md", "../outside.md"):
             self.cli("check", self.session, "--also", invalid, code=2)
-        self.cli(*args, data=body, code=2)
+        self.assertIn("本轮已完成对账", self.cli(*args, data=body, code=2))
         path = self.folder/"design-decisions.json"
         path.write_text("{}", encoding="utf-8")
         self.assertIn("evidence changed", self.cli("check", self.session, code=2))

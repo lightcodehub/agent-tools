@@ -3,7 +3,9 @@
 import argparse
 from collections import defaultdict
 from datetime import datetime
+from itertools import chain
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -14,6 +16,8 @@ sys.dont_write_bytecode = True
 import acceptance
 import review
 import review_context
+import review_readback
+import run_history
 from change_review import read, unique
 from review_snapshot import digest
 from snapshot import file_sha, git, local, project, require_ignored, snapshot, verify_receipt
@@ -48,6 +52,27 @@ def versioned(body):
     return dict(body, checksum=digest(body))
 
 
+def checkout(root):
+    return dict(head=git(root, "rev-parse", "--verify", "HEAD").decode().strip(),
+                index=digest(git(root, "ls-files", "--stage", "-z")))
+
+
+def git_inputs(root):
+    """Summarize the actual index. The review still includes unstaged and untracked inputs."""
+    def paths(*args):
+        names = [os.fsdecode(name) for name in git(root, *args).split(b"\0") if name]
+        return dict(count=len(names), first=names[:8]) if names else dict(count=0)
+
+    return dict(staged=paths("diff", "--cached", "--no-ext-diff", "--name-only", "-z", "HEAD", "--"),
+                tracked_build=paths("ls-files", "-z", "--", "build/"),
+                previous_report=(root/"tests/test-report.md").is_file())
+
+
+ONCE = ("本轮已完成对账。保留原位的回执、草稿及提交记录。仅修正表述时将草稿复制到 "
+        "tests/test-report.md 后局部修改并运行 check，不要重写评审 JSON 或重复 finish。"
+        "结论或依据改变时保留原记录，另起复验。")
+
+
 def load(root, session):
     folder = folder_for(root, session)
     state = read(local(root, folder/"verification.json"))
@@ -55,6 +80,8 @@ def load(root, session):
         raise ValueError("invalid session checksum")
     if state["candidate"] != snapshot(root) or file_sha(local(root, folder/"review.json")) != state["checkpoint"]:
         raise ValueError("acceptance candidate changed; restart review")
+    if "checkout" in state and state["checkout"] != checkout(root):
+        raise ValueError("HEAD or index changed; restart review")
     return folder, state
 
 
@@ -79,12 +106,14 @@ def show(root, folder, state, number):
 def start(root, args):
     # Independent expectation must be registered before any design or handoff is read.
     before = snapshot(root)
+    original = checkout(root)
     started = datetime.now().astimezone().isoformat(timespec="microseconds")
     initial = argparse.Namespace(action="prepare", base=None, head=None, index=False, path=[], input=[],
                                  previous=None, reuse=None, receipts=None, result=None, expect=args.expect)
     prepared, _ = review.coordinate(initial, root, all_pending=True)
     patches = prepared.pop("page", {})
     work = folder_for(root, Path(prepared["artifacts"]).parent.name)
+    prepared["git"] = dict(**git_inputs(root), ignored_artifacts=True)
     handoff = args.handoff
     if handoff == "auto":
         inputs = [p for p in (root/"build/tests/runs").glob("*/artifacts/handoff*.json")
@@ -101,17 +130,22 @@ def start(root, args):
     inventory = acceptance.inspect(root, handoff, args.consumer, sorted(also))
     if not handoff:
         prepared["handoff"] = "缺开发交接，独立核对需求、快照及自测证据"
+    history = run_history.collect(root)
+    documents = {name: review_readback.capture(root, name, doc)[0]
+                 for name, doc in inventory["rendered"].items()}
     pages = []
-    for i, body in enumerate(chunks(review_context.lines(prepared, patches, inventory)), 1):
+    context = chain(review_context.lines(prepared, patches, inventory), run_history.lines(history))
+    for i, body in enumerate(chunks(context), 1):
         out = work/f"context-{i}.json"
         require_ignored(root, out)
         review.publish(out, dict(body=body))
         pages.append(digest(body))
     state = dict(candidate=inventory["candidate"], inventory_sha256=inventory["inventory_sha256"], started=started,
+                 documents=documents, history=history, checkout=original, single_submission=True,
                  checkpoint=file_sha(work/"review.json"), handoff=handoff, consumers=args.consumer,
                  prior_runs=sorted(p.name for p in work.parent.parent.iterdir()),
                  pages=pages, batches={bid:[u["id"] for u in units] for bid,units in patches.items()})
-    if before != state["candidate"] or snapshot(root) != state["candidate"]:
+    if before != state["candidate"] or snapshot(root) != state["candidate"] or original != checkout(root):
         raise ValueError("inputs changed during inspection")
     review.publish(work/"verification.json", versioned(state))
     show(root, work, state, 1)
@@ -196,6 +230,10 @@ def finish(root, args, record):
     from report_format import check_report
     from table_headers import parse_markdown
     folder, state = load(root, args.session)
+    seal = local(root, folder/"closed.json")
+    require_ignored(root, seal)
+    if seal.exists() or (folder/"submission.json").exists():
+        raise ValueError(ONCE)
     if not isinstance(record, dict) or record.keys() != {
             "units", "findings", "basis", "evidence", "counterexamples", "decisions", "report"}:
         raise ValueError("provide units, findings, basis, evidence, counterexamples, decisions and report")
@@ -243,8 +281,12 @@ def finish(root, args, record):
             raise ValueError(f"existing output: {output.name}")
     report = {}
 
+    reviewed = dict(record["report"])
+    if "history" in reviewed:
+        reviewed["history"] = run_history.expand(root, state.get("history", {}), reviewed["history"])
+
     def prepare_report(ledger):
-        facts = report_facts(record["report"], design, ledger, proofs, args.session)
+        facts = report_facts(reviewed, design, ledger, proofs, args.session)
         body = draft(root, args.ut, args.it, args.mapping or state["handoff"], args.no_it,
                      facts=facts, require_pass=positive)
         issues = check_report(body, parse_markdown(body), Path(__file__).resolve().parent.parent/"assets")
@@ -259,16 +301,30 @@ def finish(root, args, record):
     change, code = review.coordinate(action, root, payload=plan, verify_before_publish=prepare_report)
     review.publish(decisions, design_input)
     review.publish(result, design)
-    with path.open("x", encoding="utf-8") as stream:
+    with path.open("x", encoding="utf-8", newline="") as stream:
         stream.write(report["text"])
-    bound = [str(p.relative_to(root)) for p in (decisions, result, folder/"result.json", path)]
+    draft_name = path.relative_to(root).as_posix()
+    bound = [str(p.relative_to(root)) for p in (decisions, result, folder/"result.json", path,
+                                               folder/"verification.json")]
     bound.extend(str(local(root, p).relative_to(root)) for p in receipts)
+    bound.extend(str((folder/"receipts"/f"{name}.json").relative_to(root))
+                 for name in (*state["batches"], "integration"))
+    preview = None
+    if args.preview:
+        rendered = acceptance.render(root, draft_name, digest(report["text"].encode()))
+        preview, lines = review_readback.display(root, draft_name, rendered)
+        preview["key"] = digest([args.session, lines])[:16]
     review.publish(submission, versioned(dict(input=record, normal=args.ut+args.it, negative=args.negative,
-                 no_negative=args.no_negative, hashes={p:file_sha(root/p) for p in bound})))
+                 preview=preview, no_negative=args.no_negative, hashes={p:file_sha(root/p) for p in bound})))
+    review.publish(seal, dict(session=args.session, submission_sha256=file_sha(submission)))
     output = dict(changes=change, design=design, negative_checks=sum(len(r["results"]) for r in proofs),
-                  draft=str(path.relative_to(root)), pending_lines=report["pending"],
-                  issues=report["issues"], next="核实草稿、补足证据后按权限写入报告和状态，再运行 check")
+                  draft=draft_name, pending_lines=report["pending"],
+                  issues=report["issues"], next="对账已固定。核准草稿，获准后写报告和状态，再运行 check。"
+                  "文字勘误只改正式副本，禁止重写 JSON、移动证据或再次 finish。")
     print(review_context.compact(output))
+    if preview:
+        print("\n".join(lines))
+        print(f"仅在正式副本修订文字，保留原始证据。写回后运行 verify.py check {args.session} --since {preview['key']}")
     return int(bool(code or report["pending"] or report["issues"] or not positive))
 
 
@@ -277,9 +333,16 @@ def check(root, args):
     import negative
     import document_gate
     folder, state = load(root, args.session)
-    sub = read(local(root, folder/"submission.json"))
+    submission = local(root, folder/"submission.json")
+    if state.get("single_submission"):
+        seal = read(local(root, folder/"closed.json"))
+        if seal != dict(session=args.session, submission_sha256=file_sha(submission)):
+            raise ValueError("review submission changed")
+    sub = read(submission)
     if sub.pop("checksum", None) != digest(sub):
         raise ValueError("review submission changed")
+    if args.since is not None and (not sub.get("preview") or args.since != sub["preview"]["key"]):
+        raise ValueError("expected the key at the end of this session's --preview, or omit --since for full output")
     for key, expected in sub["hashes"].items():
         path = local(root, key)
         require_ignored(root, path)
@@ -287,9 +350,11 @@ def check(root, args):
             raise ValueError("review evidence changed: " + key)
     for receipt in sub["negative"]:
         negative.verify_negative(root, receipt, state["candidate"])
+    run_history.expand(root, state.get("history", {}), sub["input"]["report"].get("history", []))
     data = document_gate.inspect_project(root, report=True)
     verdict = (data.get("recorded_verdict") or {}).get("value")
     report = document_gate.REPORT.as_posix()
+    output = []
     if data["format_ok"]:
         text = (root/report).read_text(encoding="utf-8")
         if verdict != sub["input"]["report"]["fields"]["技术验收"]:
@@ -302,6 +367,8 @@ def check(root, args):
             if rec["run_id"] not in text:
                 raise ValueError("missing independent run ID: " + rec["run_id"])
         documents = data["documents"]
+        if verdict == "PASS":
+            data["status_gaps"] = list(review_readback.pending_status(root, documents))
         extra = {}
         for name in dict.fromkeys(args.also):
             if name in documents:
@@ -315,13 +382,34 @@ def check(root, args):
             extra[name] = file_sha(path)
         if extra:
             data["readback_only"] = list(extra)
-        data["rendered"] = {
-            name: acceptance.render(root, name, extra[name] if name in extra else documents[name]["sha256"])
-            for name in dict.fromkeys([report, *args.also])}
-    if snapshot(root) != state["candidate"]:
+        previous = state.get("documents", {})
+        changed = [name for name in documents if name != report and name in previous and
+                   documents[name]["sha256"] != previous[name]["sha256"]]
+        names = dict.fromkeys([report, *args.also, *changed])
+        data["rendered"] = {}
+        for name in names:
+            expected = extra[name] if name in extra else documents[name]["sha256"]
+            doc = acceptance.render(root, name, expected)
+            prior = sub.get("preview") if name == report else previous.get(name)
+            if args.since:
+                _, lines = review_readback.display(root, name, doc, prior)
+                output.extend(lines)
+            else:
+                if prior and "plan" in prior:
+                    review_readback.display(root, name, doc, prior)
+                data["rendered"][name] = doc
+        if args.since:
+            data["since"] = args.since
+            data["changed_designs"] = changed
+    if snapshot(root) != state["candidate"] or ("checkout" in state and checkout(root) != state["checkout"]):
         raise ValueError("candidate changed during report check")
-    print("\n".join(acceptance.readable(data)))
-    return int(not data["format_ok"] or verdict != "PASS")
+    if "checkout" in state:
+        data["verified"] = ["HEAD", "index", "candidate", "evidence"] if data["format_ok"] else ["HEAD", "index", "candidate"]
+    if data["format_ok"] and any(file_sha(local(root, name)) != entry["sha256"]
+                                 for name, entry in data["documents"].items()):
+        raise ValueError("document changed during report check")
+    print("\n".join(chain(acceptance.readable(data), output)))
+    return int(not data["format_ok"] or verdict != "PASS" or bool(data.get("status_gaps")))
 
 
 def main(argv=None):
@@ -338,6 +426,8 @@ def main(argv=None):
     more.add_argument("number", type=int)
     end = sub.add_parser("finish", help="review JSON from stdin; write evidence and a report draft only")
     end.add_argument("session")
+    end.add_argument("--readback", "--preview", dest="preview", action="store_true",
+                     help="finalize once and display the draft with rendered nodes")
     end.add_argument("--ut", required=True, action="append")
     it = end.add_mutually_exclusive_group(required=True)
     it.add_argument("--it", action="append", default=[])
@@ -348,6 +438,7 @@ def main(argv=None):
     controls.add_argument("--no-negative", help="explain why no controlled fault applies to this scope")
     final = sub.add_parser("check", help="verify the saved report, session and current candidate")
     final.add_argument("session")
+    final.add_argument("--since", help="after reviewing the preview, show only changed source and rendered lines")
     final.add_argument("--also", action="append", default=[], help="also render changed design or candidate Markdown")
     for action in (begin, more, end, final):
         action.add_argument("--root", type=Path, default=Path.cwd())

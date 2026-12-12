@@ -1,6 +1,7 @@
 """Replay only acceptance on a reviewed Outbox input. A replay is not a new end-to-end trial."""
 import argparse
 import json
+from math import isfinite
 from pathlib import Path
 import shutil
 import subprocess
@@ -77,7 +78,9 @@ def replay(run, timeout):
         return check["format_ok"]
 
 
-def assess(run, result, baseline_replay=None):
+def assess(run, result, baseline_replay=None, prices=None):
+    if prices is not None and (len(prices) != 3 or not all(isfinite(n) and n >= 0 for n in prices)):
+        raise ValueError("expected three finite nonnegative prices per million tokens")
     fingerprint = verify_source(run)
     baseline = baseline_replay or run
     if result == baseline:
@@ -111,8 +114,13 @@ def assess(run, result, baseline_replay=None):
         check = flow.artifact_check(folder/"project", "validator")
         marks.insert(2, check["format_ok"])
         passed = False if False in marks else (None if None in marks else True)
+        usage = compare.measured(record, prices)
+        if usage.get("estimated_cost") is not None and not isfinite(usage["estimated_cost"]):
+            raise ValueError("estimated cost exceeds numeric range")
         rows[side] = dict(passed=passed, verdict=check.get("recorded_verdict"), marks=marks,
-                          skill=record["skill_sha256"], usage=compare.measured(record, None))
+                          skill=record["skill_sha256"], usage=usage)
+    if prices is not None:
+        rows["prices_per_million"] = dict(zip(compare.TOKENS, prices))
     rows["change_percent"] = compare.change(rows["baseline"]["usage"], rows["replay"]["usage"])
     rows.update(input_sha256=fingerprint, model=bench.MODEL, effort="high")
     return rows
@@ -125,10 +133,14 @@ def main():
     mode.add_argument("--codex", action="store_true")
     mode.add_argument("--score", type=Path)
     parser.add_argument("--baseline-replay", type=Path, help="compare with a prior replay of the same input")
+    parser.add_argument("--prices", type=float, nargs=3, metavar=("UNCACHED", "CACHED", "OUTPUT"),
+                        help="optional prices per million tokens, offline scoring only")
     parser.add_argument("--timeout", type=int, default=1200)
     args = parser.parse_args()
     if args.baseline_replay and not args.score:
         parser.error("--baseline-replay requires --score")
+    if args.prices and not args.score:
+        parser.error("--prices requires --score")
     if not 1 <= args.timeout <= 3600:
         parser.error("expected 1..3600 seconds")
     run = args.from_run.resolve()
@@ -136,7 +148,8 @@ def main():
         if args.codex:
             return int(not replay(run, args.timeout))
         if args.score:
-            rows = assess(run, args.score.resolve(), args.baseline_replay.resolve() if args.baseline_replay else None)
+            rows = assess(run, args.score.resolve(), args.baseline_replay.resolve() if args.baseline_replay else None,
+                          args.prices)
             print(json.dumps(rows, ensure_ascii=False, indent=2))
             return 0 if rows["replay"]["passed"] and rows["baseline"]["passed"] else 1
         print(verify_source(run))

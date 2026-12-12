@@ -97,6 +97,8 @@ class Entry(unittest.TestCase):
     def test_reviewed_draft_passes_real_template_and_evidence_checks(self):
         for integration in (False, True):
             args, facts = self.reviewed(integration)
+            scope = "整体验收，工作树" + ("。" if integration else "")
+            facts["fields"]["本次实施范围"] = scope
             facts["fields"]["文档核验"] = "逐行核对待核清单，已确认金额与实现一致"
             facts["fields"]["数据位置"] = "内存"
             path = self.project.write("build/facts.json", json.dumps(facts))
@@ -108,6 +110,9 @@ class Entry(unittest.TestCase):
             self.assertNotIn("复验范围", body)
             self.assertIn(" UTC 至 ", body)
             self.assertIn("| 数据位置 | 内存 |", body)
+            self.assertIn(f"| 本次实施范围 | {scope} |", body)
+            sep = "。" if integration else "，"
+            self.assertIn(f"- 技术验收结论：PASS，整体验收，工作树{sep}版本见报告信息。", body)
             self.assertIn(f"[回执](../{args[1]})", body)
             self.assertIn("| 无 | — | — | — |", body)
             condition = next(line for line in body.splitlines() if "../design-doc/订单/index.md#10-验收标准)" in line)
@@ -119,6 +124,40 @@ class Entry(unittest.TestCase):
             result = self.project.fixture.cli("--report", "--extract")
             self.assertEqual(result["recorded_verdict"]["value"], "PASS")
             self.assertEqual(len(result["instances"]), 2 if integration else 1)
+
+    def test_criterion_ranges_use_rendered_references_and_real_observations(self):
+        args, facts = self.reviewed()
+        path = self.project.fixture.module
+        text = path.read_text()
+        case = next(row for row in text.splitlines() if row.startswith("| `订单-UT-001`"))
+        criterion = next(row for row in text.splitlines() if "| `订单-UT-001` | ⏳ 待实现 |" in row)
+        methods = [
+            "`订单-UT-001` 至 `订单-UT-003`、`订单-UT-001`。",
+            "[`订单-UT-001`](#cases-UT)～[`订单-UT-003`](#cases-UT)。",
+            "`订单-UT-001` 至 `其他-UT-003`。",
+            "`订单-UT-001`、`run 订单-UT-002`、[手工](./订单-UT-003)。",
+        ]
+        text = text.replace(case, "\n".join(case.replace("UT-001", f"UT-{i:03}") for i in (1, 2, 3)))
+        path.write_text(text.replace(criterion, "\n".join(
+            criterion.replace("`订单-UT-001`", method) for method in methods)))
+        args[1] = self.run_tests()
+        facts["criteria"]["订单"] = [["PASS"] for _ in methods]
+        data = self.project.write("build/facts.json", json.dumps(facts))
+        for ids in ((1, 2, 3), (1, 3)):
+            args[-1].write_text(json.dumps({"cases": {f"订单-UT-{i:03}": ["test_order.Order.test_total"]
+                                                      for i in ids}}))
+            body = self.render(*args, "--facts", data)
+            rows = [s for s in body.splitlines() if "../design-doc/订单/index.md#10-验收标准)" in s]
+            self.assertEqual(len(rows), len(methods))
+            for row in rows[:2]:
+                self.assertEqual(row.count("`订单-UT-001` PASS"), 1)
+                self.assertIn("`订单-UT-002` " + ("PASS" if 2 in ids else "待核"), row)
+                self.assertIn("`订单-UT-003` PASS", row)
+            self.assertNotIn("订单-UT-002", rows[2])
+            self.assertIn("`其他-UT-003` 待核", rows[2])
+            self.assertIn("`订单-UT-001` PASS", rows[3])
+            self.assertNotIn("订单-UT-002", rows[3])
+            self.assertNotIn("订单-UT-003", rows[3])
 
     def test_reviewed_inventory_does_not_imply_approval(self):
         args, facts = self.reviewed()

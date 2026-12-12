@@ -164,6 +164,14 @@ class Replay(unittest.TestCase):
                 result = replay.assess(source, new, old)
                 self.assertTrue(result["baseline"]["passed"] and result["replay"]["passed"])
                 self.assertEqual(result["change_percent"]["uncached_input_tokens"], -50)
+                self.assertNotIn("estimated_cost", result["baseline"]["usage"])
+                priced = replay.assess(source, new, old, [2, 1, 10])
+                self.assertEqual(priced["baseline"]["usage"]["estimated_cost"], (20*2 + 20 + 30)/1e6)
+                self.assertEqual(priced["replay"]["usage"]["estimated_cost"], (10*2 + 20 + 30)/1e6)
+                self.assertIsNone(replay.assess(source, new, old, [0, 0, 0])["change_percent"]["estimated_cost"])
+                for invalid in ([1, 2], [float("nan"), 1, 3], [0, 2, -1]):
+                    with self.assertRaisesRegex(ValueError, "prices"):
+                        replay.assess(source, new, old, invalid)
                 with self.assertRaisesRegex(ValueError, "distinct"):
                     replay.assess(source, new, new)
                 verify.side_effect = lambda folder: "different" if folder == old else "same"
