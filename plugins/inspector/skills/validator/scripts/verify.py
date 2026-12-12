@@ -8,12 +8,14 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 from urllib.parse import quote
 
 sys.dont_write_bytecode = True
 import acceptance
+import active_checks
 import review
 import review_context
 import review_readback
@@ -128,20 +130,24 @@ def start(root, args):
             if path.lower().endswith(".md") and not path.startswith("design-doc/") and (root/path).is_file():
                 also.add(path)
     inventory = acceptance.inspect(root, handoff, args.consumer, sorted(also))
+    index = inventory.get("handoff", {})
     if not handoff:
         prepared["handoff"] = "缺开发交接，独立核对需求、快照及自测证据"
     history = run_history.collect(root)
+    risks = active_checks.plan(inventory, patches)
     documents = {name: review_readback.capture(root, name, doc)[0]
                  for name, doc in inventory["rendered"].items()}
     pages = []
-    context = chain(review_context.lines(prepared, patches, inventory), run_history.lines(history))
+    context = chain(review_context.lines(prepared, patches, inventory), run_history.lines(history),
+                    active_checks.lines(risks))
     for i, body in enumerate(chunks(context), 1):
         out = work/f"context-{i}.json"
         require_ignored(root, out)
         review.publish(out, dict(body=body))
         pages.append(digest(body))
     state = dict(candidate=inventory["candidate"], inventory_sha256=inventory["inventory_sha256"], started=started,
-                 documents=documents, history=history, checkout=original, single_submission=True,
+                 handoff_sha256=index.get("sha256") if index.get("verified") else None,
+                 documents=documents, history=history, risks=risks, checkout=original, single_submission=True,
                  checkpoint=file_sha(work/"review.json"), handoff=handoff, consumers=args.consumer,
                  prior_runs=sorted(p.name for p in work.parent.parent.iterdir()),
                  pages=pages, batches={bid:[u["id"] for u in units] for bid,units in patches.items()})
@@ -150,6 +156,22 @@ def start(root, args):
     review.publish(work/"verification.json", versioned(state))
     show(root, work, state, 1)
     return 0
+
+
+def negative_targets(root, session, module):
+    """Use the reviewed handoff only as a name index, never as test evidence."""
+    from coverage_map import inventory
+    folder, state = load(root, session)
+    if (folder/"closed.json").exists() or not state.get("handoff_sha256"):
+        raise ValueError("--session requires an open review with a verified handoff")
+    path = local(root, state["handoff"])
+    if file_sha(path) != state["handoff_sha256"]:
+        raise ValueError("handoff changed since start")
+    matches = read(path)["coverage"]["matched"]
+    definitions, _ = inventory(root)
+    if file_sha(path) != state["handoff_sha256"] or snapshot(root) != state["candidate"]:
+        raise ValueError("candidate or handoff changed during target selection")
+    return {case: tests for case, tests in matches.items() if definitions[case]["module"] == module}
 
 
 def changes(record, state):
@@ -188,7 +210,7 @@ def changes(record, state):
                 findings=findings, counterexamples=examples, resolutions={}))
 
 
-def report_facts(body, design, ledger, negatives, session):
+def report_facts(body, design, ledger, negatives, session, active=None):
     """Derive only mechanical report fields. The independent reviewer supplies all decisions."""
     from report_draft import literal
     facts = dict(body)
@@ -201,6 +223,12 @@ def report_facts(body, design, ledger, negatives, session):
         f"设计清单 {design['total']} 项，未对账 {len(design['unaccounted'])}。"
         f"阻断 {ledger['blocking']} 项。见 `build/tests/runs/{session}/artifacts/result.json`，"
         f"指纹 {literal(ledger['result_sha256'])}。")
+    if active and active["summary"]["total"]:
+        counts = active["summary"]["dispositions"]
+        fields["审查完成情况"] += (f"主动核查 {active['summary']['total']} 项，"
+            f"受控故障检出覆盖 {counts.get('variant', 0)} 项，"
+            f"独立探针 {counts.get('probe', 0)} 项，不适用 {counts.get('na', 0)} 项，"
+            f"受阻 {counts.get('blocked', 0)} 项。")
     if fields.get("技术验收") == "PASS" and (not ledger["coverage_complete"] or ledger["blocking"]
             or design["reviewed"].get("未核实") or not fields.get("独立反例与风险")
             or any(item["status"] == "question" for item in ledger["integration"]["counterexamples"])):
@@ -216,8 +244,11 @@ def report_facts(body, design, ledger, negatives, session):
         history = list(facts.get("history", []))
         for rec in negatives:
             for case in rec["results"]:
+                command = literal(shlex.join(case["argv"]))
+                if case["test"] not in case["argv"]:
+                    command += "，目标 "+literal(case["test"])
                 history.append(["本轮负向", literal(case["path"])+" · "+literal(case["label"]),
-                                literal(rec["command"])+"，目标 "+literal(case["test"]),
+                                command,
                                 literal(case["exception"])+" · "+literal(case["signal"])+"，原版对照通过",
                                 "隔离变体，见 "+literal(case["log"])])
         facts["history"] = history
@@ -234,7 +265,7 @@ def finish(root, args, record):
     require_ignored(root, seal)
     if seal.exists() or (folder/"submission.json").exists():
         raise ValueError(ONCE)
-    if not isinstance(record, dict) or record.keys() != {
+    if not isinstance(record, dict) or record.keys()-{"risks"} != {
             "units", "findings", "basis", "evidence", "counterexamples", "decisions", "report"}:
         raise ValueError("provide units, findings, basis, evidence, counterexamples, decisions and report")
     if not all(isinstance(record[k], list) for k in ("units", "findings", "counterexamples", "decisions")):
@@ -264,13 +295,15 @@ def finish(root, args, record):
         if path.parent.parent.name in state["prior_runs"] or (
                 datetime.fromisoformat(read(path)["started_at"]) < datetime.fromisoformat(state["started"])):
             raise ValueError(f"expected a new validator execution after start: {name}")
-    if positive:
-        for name in args.ut + args.it:
-            verify_receipt(root, name, role="validator", candidate=state["candidate"])
+    normal = [verify_receipt(root, name, role="validator", candidate=state["candidate"])
+              for name in args.ut + args.it] if positive else []
     proofs = [negative.verify_negative(root, name, state["candidate"]) for name in args.negative]
     if len({p["run_id"] for p in proofs}) != len(proofs):
         raise ValueError("duplicate negative run")
+    active = active_checks.resolve(root, folder, state.get("risks", {}), proofs, normal,
+                                   record.get("risks", []), positive)
     plan = changes(record, state)
+    plan["integration"]["counterexamples"].extend(active["examples"])
     path = folder/"report-draft.md"
     decisions = folder/"design-decisions.json"
     result = folder/"design-result.json"
@@ -286,7 +319,7 @@ def finish(root, args, record):
         reviewed["history"] = run_history.expand(root, state.get("history", {}), reviewed["history"])
 
     def prepare_report(ledger):
-        facts = report_facts(reviewed, design, ledger, proofs, args.session)
+        facts = report_facts(reviewed, design, ledger, proofs, args.session, active)
         body = draft(root, args.ut, args.it, args.mapping or state["handoff"], args.no_it,
                      facts=facts, require_pass=positive)
         issues = check_report(body, parse_markdown(body), Path(__file__).resolve().parent.parent/"assets")
@@ -296,6 +329,8 @@ def finish(root, args, record):
         report.update(text=body, issues=issues, pending=pending)
         if snapshot(root) != state["candidate"]:
             raise ValueError("candidate changed while generating report")
+        if any(file_sha(local(root, name)) != expected for name, expected in active["logs"].items()):
+            raise ValueError("probe log changed during review")
 
     action = argparse.Namespace(action="finalize", state=str(folder/"review.json"))
     change, code = review.coordinate(action, root, payload=plan, verify_before_publish=prepare_report)
@@ -314,10 +349,13 @@ def finish(root, args, record):
         rendered = acceptance.render(root, draft_name, digest(report["text"].encode()))
         preview, lines = review_readback.display(root, draft_name, rendered)
         preview["key"] = digest([args.session, lines])[:16]
+    hashes = {p:file_sha(local(root, p)) for p in bound}
+    hashes.update(active["logs"])
     review.publish(submission, versioned(dict(input=record, normal=args.ut+args.it, negative=args.negative,
-                 preview=preview, no_negative=args.no_negative, hashes={p:file_sha(root/p) for p in bound})))
+                 active=active, preview=preview, no_negative=args.no_negative, hashes=hashes)))
     review.publish(seal, dict(session=args.session, submission_sha256=file_sha(submission)))
-    output = dict(changes=change, design=design, negative_checks=sum(len(r["results"]) for r in proofs),
+    output = dict(changes=change, design=design, active=active["summary"],
+                  negative_checks=sum(len(r["results"]) for r in proofs),
                   draft=draft_name, pending_lines=report["pending"],
                   issues=report["issues"], next="对账已固定。核准草稿，获准后写报告和状态，再运行 check。"
                   "文字勘误只改正式副本，禁止重写 JSON、移动证据或再次 finish。")
@@ -348,8 +386,7 @@ def check(root, args):
         require_ignored(root, path)
         if file_sha(path) != expected:
             raise ValueError("review evidence changed: " + key)
-    for receipt in sub["negative"]:
-        negative.verify_negative(root, receipt, state["candidate"])
+    proofs = [negative.verify_negative(root, receipt, state["candidate"]) for receipt in sub["negative"]]
     run_history.expand(root, state.get("history", {}), sub["input"]["report"].get("history", []))
     data = document_gate.inspect_project(root, report=True)
     verdict = (data.get("recorded_verdict") or {}).get("value")
@@ -361,11 +398,19 @@ def check(root, args):
             raise ValueError("report verdict differs from submitted decision")
         if state["candidate"] not in text or read(folder/"result.json")["result_sha256"] not in text:
             raise ValueError("report lacks the verified candidate or result fingerprint")
+        normal = []
         for name in sub["normal"]:
             rec = verify_receipt(root, name, role="validator", candidate=state["candidate"],
                                  require_pass=verdict == "PASS")
+            normal.append(rec)
             if rec["run_id"] not in text:
                 raise ValueError("missing independent run ID: " + rec["run_id"])
+        if "risks" in state:
+            active = active_checks.resolve(root, folder, state["risks"], proofs, normal,
+                                           sub["input"].get("risks", []), verdict == "PASS")
+            if active != sub.get("active"):
+                raise ValueError("active check evidence changed")
+            data["active"] = active["summary"]
         documents = data["documents"]
         if verdict == "PASS":
             data["status_gaps"] = list(review_readback.pending_status(root, documents))
@@ -451,7 +496,7 @@ def main(argv=None):
             options = tail[1:tail.index("--") if "--" in tail else None]
             prefix = [] if "--root" in options or any(s.startswith("--root=") for s in options) else ["--root", "."]
             if tail[0] == "negative":
-                return negative.main(prefix + tail[1:])
+                return negative.main(prefix + tail[1:], targets=negative_targets)
             if any(s.startswith(("--ro", "--ph")) and not s.startswith("--root") for s in options):
                 raise ValueError("verify test records normal validator runs only")
             return test_run.main(["--role", "validator", "--phase", "normal", *prefix, *tail[1:]])

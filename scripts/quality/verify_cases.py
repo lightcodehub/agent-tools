@@ -110,6 +110,58 @@ class Verify(unittest.TestCase):
         (self.root/self.prior).write_text("{}")
         self.cli(*args, code=2)
 
+    def test_active_checks_require_separate_evidence_and_recheck_probe(self):
+        design = self.root/"design-doc/订单/index.md"
+        design.write_text(design.read_text().replace("[示例](#create)示例",
+                          "[示例](#create)金额丢失精度时拒绝提交"))
+        first, count = self.start()
+        pages = first + "".join(self.cli("read", self.session, str(i)) for i in range(2, count+1))
+        self.assertIn('R1 "订单"', pages)
+        self.assertIn('R2 "订单"', pages)
+        fault = ["R2 错误总数", *FAULT[1:]]
+        negative = json.loads(self.cli("negative", "--jobs", "2", *COMMAND, "-k", "{test}", data=[fault]))
+        normal = json.loads(self.cli("test", *COMMAND))
+        args = [*self.finish, "--negative", negative["receipt"], "--ut", normal["receipt"]]
+        body = self.submission(pages)
+        body["counterexamples"] = []
+        self.assertIn("unresolved active checks", self.cli(*args, data=body, code=2))
+        self.assertFalse((self.folder/"closed.json").exists())
+        probe = self.folder/"probe.log"
+        probe.write_text("合成测试数据，拒绝路径未写入")
+        body["risks"] = [["R1", "probe", probe.name, "合成探针对照，拒绝后无写入"]]
+        result = json.loads(self.cli(*args, data=body))
+        self.assertEqual(result["active"]["dispositions"], {"variant": 1, "probe": 1})
+        draft = (self.root/result["draft"]).read_text()
+        self.assertNotIn("{test}", draft)
+        self.assertIn("-k test_order.Order.test_total", draft)
+        self.report.write_text(draft)
+        self.update_status()
+        final = self.cli("check", self.session)
+        self.assertEqual(json.loads(final.splitlines()[0])["active"], result["active"])
+        probe.write_text("已替换")
+        self.assertIn("evidence changed", self.cli("check", self.session, code=2))
+
+    def test_handoff_selectors_stop_a_bad_batch_before_starting_any_test(self):
+        self.project.write("README.md", "示例\n")
+        rec = self.project.cli("--role", "developer", *COMMAND, command="test_run.py")
+        sent = self.project.cli("--receipt", rec["receipt"], "--request", "README.md",
+                                "--map", self.mapping, command="handoff.py")
+        self.start()
+        args = ["negative", "--session", self.session, *COMMAND, "-k", "{test}"]
+        runs = self.root/"build/tests/runs"
+        before = set(runs.iterdir())
+        short = ["核实错误名称", *FAULT[1:4], FAULT[4][:-2], FAULT[5]]
+        msg = self.cli(*args, data=[FAULT, short], code=2)
+        self.assertIn("No tests started", msg)
+        self.assertIn(FAULT[4], msg)
+        self.assertEqual(before, set(runs.iterdir()))
+        alias = [*FAULT[:4], "订单-UT-001", FAULT[5]]
+        result = json.loads(self.cli(*args, data=[alias]))
+        self.assertEqual(result["results"][0]["test"], FAULT[4])
+        self.assertEqual(result["status"], "DETECTED")
+        (self.root/sent["handoff"]).write_text("{}")
+        self.assertIn("handoff changed", self.cli(*args, data=[alias], code=2))
+
     def test_complete_independent_run_and_bound_evidence(self):
         self.project.write("notes.txt", "long line " * 1700)
         self.project.write("skills/orders/SKILL.md", "# 接入说明\n\n使用 `orders.total`。\n")

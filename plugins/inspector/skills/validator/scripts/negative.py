@@ -1,5 +1,6 @@
 """Compare explicit one-edit fault variants with the same tests in fresh project copies."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -211,6 +212,8 @@ def verify_negative(root, path, candidate=None):
               and item["candidate"] == (candidate or snapshot(root)), "invalid or stale negative receipt")
         check(item["sha256"] == digest({k: v for k, v in item.items() if k != "sha256"}),
               "changed negative receipt")
+        jobs = item.get("jobs", 1)
+        check(type(jobs) is int and jobs in (1, 2), "invalid negative job count")
         files = inputs(root)
         for index, row in enumerate(item["results"]):
             spec = specification({key: row[key] for key in FIELDS})
@@ -218,6 +221,7 @@ def verify_negative(root, path, candidate=None):
                   and row["variant_sha256"] == digest(change(root, files, spec)), "invalid variant")
             key = row["control"]
             check(re.fullmatch("control-[0-9]+", key), "bad control reference")
+            check(jobs == 1 or row["framework"] == "unittest", "parallel verification requires unittest")
             states = baseline(root, folder, item["controls"][key], spec, item["argv"], key)
             detected(root, folder, row, spec, item["argv"], f"variant-{index}", states)
         return item
@@ -225,10 +229,27 @@ def verify_negative(root, path, candidate=None):
         raise ValueError("invalid negative receipt") from exc
 
 
-def run(args, argv, batch):
+def select_targets(specs, mapping):
+    """Reject typos and ambiguous case IDs before any control or variant executes."""
+    names = {name for candidates in mapping.values() for name in candidates}
+    for spec in specs:
+        target = spec["test"]
+        if target in names:
+            continue
+        if target in mapping and len(mapping[target]) == 1:
+            spec["test"] = mapping[target][0]
+            continue
+        suggestions = mapping.get(target) or sorted(name for name in names if name.startswith(target))
+        raise ValueError(f"{spec['label']}: expected exact module test name or unambiguous case ID, "
+                         f"got {target!r}, candidates: {suggestions[:4]}. No tests started.")
+
+
+def run(args, argv, batch, *, targets=None):
     root = project(args.root)
     check(isinstance(batch, list) and batch, "need a nonempty JSON array on stdin")
     specs = [specification(entry) for entry in batch]
+    if targets and args.session:
+        select_targets(specs, targets(root, args.session, args.module))
     check(len({s["label"] for s in specs}) == len(specs), "duplicate label")
     check(argv and Path(argv[0]).stem.lower() not in {"sh", "bash", "zsh", "cmd", "powershell", "pwsh"}
           and all(not re.search(r"(?:^|=)(?:/|[A-Za-z]:)|(?:^|[/=])\.\.(?:/|$)|\\", a)
@@ -239,43 +260,66 @@ def run(args, argv, batch):
     folder = root / "build/tests/runs" / str(uuid.uuid4())
     receipt = folder / "artifacts/negative.json"
     data = folder / "data"
-    for spec in specs:
+    groups, keys = {}, []
+    for index, spec in enumerate(specs):
         change(root, files, spec)
-        command_for(argv, spec, receipt.parent, data)
+        selected, framework, _, _ = command_for(argv, spec, receipt.parent, data)
+        check(args.jobs == 1 or framework == "unittest", "--jobs 2 requires independent unittest copies")
+        first = groups.setdefault(tuple(selected), index)
+        keys.append(f"control-{first}")
     for path in (receipt, receipt.parent, data):
         require_ignored(root, path)
     folder.mkdir(mode=0o700, parents=True)
     receipt.parent.mkdir()
     data.mkdir()
-    results, controls, cache = [], {}, {}
+    controls, results = {}, []
     started = now()
-    try:
-        for index, spec in enumerate(specs):
+
+    def control(index):
+        try:
+            return attempt(root, folder, files, argv, specs[index], keys[index], args.timeout)
+        except (OSError, ValueError) as exc:
+            return dict(log=None, exit_code=None, reason=str(exc))
+
+    def trial(index):
+        spec, key = specs[index], keys[index]
+        original = controls[key]
+        row = dict(spec, status="INVALID", control=key, log=original["log"], exit_code=original["exit_code"],
+                   source_sha256=files[spec["path"]])
+        try:
+            check(original["log"], original["reason"])
+            states = baseline(root, folder, original, spec, argv, key)
             variant = change(root, files, spec)
-            row = dict(spec, status="INVALID", log=None, exit_code=None,
-                       source_sha256=files[spec["path"]], variant_sha256=digest(variant))
-            results.append(row)
+            row["variant_sha256"] = digest(variant)
+            key = f"variant-{index}"
+            row.update(attempt(root, folder, files, argv, spec, key, args.timeout, variant))
+            detected(root, folder, row, spec, argv, key, states)
+            row["status"] = "DETECTED"
+        except (OSError, ValueError) as exc:
+            row["reason"] = str(exc)
+        return row
+
+    try:
+        if args.jobs == 1:
+            for index, key in enumerate(keys):
+                if key not in controls:
+                    controls[key] = control(index)
+                results.append(trial(index))
+        else:
+            # Finish each distinct control once, then recheck it for every
+            # requested target. Only the parent assembles ordered evidence.
+            pool = ThreadPoolExecutor(max_workers=args.jobs)
             try:
-                selected = tuple(command_for(argv, spec, receipt.parent, data)[0])
-                if selected not in cache:
-                    key = f"control-{index}"
-                    controls[key] = attempt(root, folder, files, argv, spec, key, args.timeout)
-                    cache[selected] = key
-                key = row["control"] = cache[selected]
-                row.update(log=controls[key]["log"], exit_code=controls[key]["exit_code"])
-                states = baseline(root, folder, controls[key], spec, argv, key)
-                key = f"variant-{index}"
-                row.update(attempt(root, folder, files, argv, spec, key, args.timeout, variant))
-                detected(root, folder, row, spec, argv, key, states)
-                row["status"] = "DETECTED"
-            except (OSError, ValueError) as exc:
-                row["reason"] = str(exc)
+                controls = dict(zip((keys[i] for i in groups.values()), pool.map(control, groups.values())))
+                results = list(pool.map(trial, range(len(specs))))
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
     finally:
         shutil.rmtree(local(root, data))
     check(snapshot(root) == candidate, "candidate changed during negative verification")
     status = "DETECTED" if all(r["status"] == "DETECTED" for r in results) else "INVALID"
     item = dict(schema=1, role="validator", phase="negative", module=args.module, command=shlex.join(argv),
-                argv=argv, started_at=started, ended_at=now(), candidate=candidate, run_id=folder.name,
+                argv=argv, jobs=args.jobs, started_at=started, ended_at=now(), candidate=candidate, run_id=folder.name,
                 receipt=receipt.relative_to(root).as_posix(), status=status, results=results, controls=controls)
     item["sha256"] = digest(item)
     require_ignored(root, receipt)
@@ -289,15 +333,19 @@ def run(args, argv, batch):
     return 0 if status == "DETECTED" else 1
 
 
-def main(argv=None):
+def main(argv=None, *, targets=None):
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(description=__doc__, usage="%(prog)s negative [options] -- COMMAND [ARG ...]")
     parser.add_argument("--root", required=True)
     parser.add_argument("--module", required=True)
+    if targets:
+        parser.add_argument("--session", help="check names or resolve case IDs from this session's handoff")
     parser.add_argument("--timeout", type=int, default=60)
+    parser.add_argument("--jobs", type=int, choices=(1, 2), default=1,
+                        help="2 only for reviewed, independent unittest copies without shared external state")
     split = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:split])
     if not argv[split+1:] or args.timeout <= 0 or not re.fullmatch(r"\w+(?:[.-]\w+)*", args.module):
         parser.error("need module, positive timeout and explicit -- COMMAND [ARG ...]")
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    return run(args, argv[split+1:], json.load(sys.stdin))
+    return run(args, argv[split+1:], json.load(sys.stdin), targets=targets)

@@ -23,4 +23,4 @@
 
 [项目环境和风险盘点](references/preflight.md)仅用于定位。可按[测试执行器](references/test-run.md)记录实际结果，按[交接规则](references/handoff.md)核对候选。独立验收支持[报告草稿](references/report-draft.md)。
 
-整体工作树首验先用[统一入口](references/verify.md)，按阶段取证、执行和核准报告。历史回执仅用于报告 C 表。读完草稿预览后可按原文和渲染变化读回，最终仍全量核验证据和状态。分项验收用[合并取证](references/contract-review.md#取证步骤)一次查看交接、短编号清单和文档渲染。大项目先看摘要再按文件补读。独立执行后用[草稿工具](references/report-draft.md)复用已核实的用例映射，最终以本轮实跑证据和独立判定为准。
+整体工作树首验先用[统一入口](references/verify.md)，按阶段取证、执行和核准报告。按[主动反例](references/verify.md#验证与对照)逐项核实适用的故障保护。同批独立的 unittest 负向副本可选择双路执行。历史回执仅用于报告 C 表。读完草稿预览后可按原文和渲染变化读回，最终仍全量核验证据和状态。分项验收用[合并取证](references/contract-review.md#取证步骤)一次查看交接、短编号清单和文档渲染。大项目先看摘要再按文件补读。独立执行后用[草稿工具](references/report-draft.md)复用已核实的用例映射，最终以本轮实跑证据和独立判定为准。
