@@ -2,18 +2,20 @@
 import re
 from collections import defaultdict
 
-from rendered_literals import rendered_text
+from rendered_literals import node_text, rendered_text
 from rendered_prose import rendered_tables, table_fields
+from table_headers import GROUP_LABEL, group_caption, group_column, links_in
 
 
 NUMBER = re.compile(r"^(\d+(?:\.\d+)*)(?:[.、]\s*|\s+)(.+)$")
-GROUP_LABEL = re.compile(r"^(?:本组|(?:对应|适用|覆盖|验证|关联|所属)?(?:功能|共享规则|用例组|分组|归属))\s*[:：]")
 GENERIC = {"内部设计与共享规则", "内部职责与协作", "共享规则与定义", "共享规则", "共享定义",
            "功能索引", "功能行为与接口", "函数/方法接口", "函数接口", "方法接口", "验证关联"}
 CASE_SECTIONS = {"8.2": ("UT", "测试场景", "测试场景"), "8.4": ("IT", "场景与输入", "集成测试场景")}
-CASE = r"([A-Za-z0-9_]+(?:[-.][A-Za-z0-9_]+)*?-(?:UT|IT)-)(\d+)"
-CASE_ID = re.compile(CASE)
-CASE_RANGE = re.compile(CASE + r"\s*(?:至|到|[~～–—-]|\.\.)\s*" + CASE)
+# Match the complete module (including Unicode), independently of parameter labels.
+CASE = r"(\w+(?:[-.]\w+)*?-(?:UT|IT)-)([0-9]{3,})"
+CASE_ID = re.compile(r"(?<![\w.-])" + CASE + r"(?!\w)")
+CASE_RANGE = re.compile(r"(?<![\w.-])" + CASE + r"\s*(?:至|到|[~～–—-]|\.\.)\s*" + CASE + r"(?!\w)")
+CASE_LITERAL = re.compile(CASE + r"(?:\[[^]\n]+\]|/[^\n]+)?")
 INDIRECT = re.compile(r"不计入|不覆盖|未覆盖|待核实|仅(?:为|作|用于)(?:准备|前置|观察|观测)")
 
 
@@ -35,7 +37,10 @@ def reverse_cases(tokens):
             if level <= 4:
                 verification = level == 4 and title == "验证关联" and feature
         elif verification and token.type == "inline":
-            for clause in re.split(r"[。；;\n]", rendered_text(token)):
+            # Keep neighbouring Chinese prose out of a code-formatted ID.
+            content = "".join(f" {n.content} " if n.type == "code_inline" else node_text(n)
+                              for n in token.children)
+            for clause in re.split(r"[。；;\n]", content):
                 if INDIRECT.search(clause):
                     continue
                 for span in CASE_RANGE.finditer(clause):
@@ -87,37 +92,9 @@ def definition_role(template, headings, template_headings):
     return "review"
 
 
-def links_in(cell):
+def named_links(cell):
     """A link must have a displayed name. Code containing Markdown has no link nodes."""
-    href = None
-    result = []
-    for child in cell.children:
-        if child.type == "link_open":
-            href = child.attrGet("href")
-            named = False
-        elif child.type == "link_close":
-            if href and named:
-                result.append(href)
-            href = None
-        elif href and child.content.strip() and child.type in ("text", "code_inline"):
-            named = True
-    return result
-
-
-def group_caption(inline):
-    """A caption can be a standalone link/strong label or an explicit ownership statement."""
-    label = rendered_text(inline)
-    if GROUP_LABEL.match(label) or label.rstrip("：:").endswith("组"):
-        return True
-    children = [n for n in inline.children if n.type != "text" or n.content.strip()]
-    if not children or children[0].type not in ("strong_open", "link_open"):
-        return False
-    depth = 0
-    for node in children[:-1]:
-        depth += node.nesting
-        if depth == 0:
-            return False
-    return children[-1].type == children[0].type.replace("_open", "_close")
+    return [href for label, href in links_in(cell) if label and href]
 
 
 def check_cases(tokens, classify, case_rows=None):
@@ -139,39 +116,45 @@ def check_cases(tokens, classify, case_rows=None):
                 section = CASE_SECTIONS.get(number[1]) if level == 3 and number else None
             # Each new heading starts its own scope; an unlinked sibling cannot
             # borrow a previous group's target. A heading can own several tables.
-            heading_links = links_in(inline) if section and level > 3 else []
+            heading_links = named_links(inline) if section and level > 3 else []
             caption_links = None
             continue
         if section is None:
             continue
         if token.type == "paragraph_open" and token.level == 0:
             inline = tokens[i + 1]
-            caption_links = links_in(inline) if group_caption(inline) else None
+            caption_links = named_links(inline) if group_caption(inline) else None
         elif token.type == "table_open":
             table = tables[token.map[0] + 1]
             group = heading_links if caption_links is None else caption_links
             caption_links = None  # A standalone caption applies to its own table.
             fields = table_fields(table)
             namespace, scene_field, rule_name = section
-            if scene_field not in fields:
+            if scene_field not in fields or "用例编号" not in fields:
+                if scene_field in fields or "用例编号" in fields:
+                    detail = f"表头缺少“用例编号”或“{scene_field}”，逐行核实实际场景和设计落点"
+                    findings.append(dict(line=table["line"], rule=rule_name + "归属待核实", detail=detail))
+                    if case_rows is not None:
+                        for row in table["rows"][1:]:
+                            case = rendered_text(row[fields.index("用例编号")]) if "用例编号" in fields else ""
+                            case_rows.append(dict(line=row[0].map[0]+1, case=case, targets=[], reverse=[], review=detail))
                 continue
             scenario = fields.index(scene_field)
-            identifier = fields.index("用例编号") if "用例编号" in fields else None
+            identifier = fields.index("用例编号")
             for row in table["rows"][1:]:
-                filled = [idx for idx, cell in enumerate(row) if cell.content.strip()]
-                if (len(filled) == 1 and filled[0] in (identifier, scenario) and
-                        group_caption(row[filled[0]])):
-                    group = links_in(row[filled[0]])
+                caption = group_column(row, fields, scene_field)
+                if caption is not None:
+                    group = named_links(row[caption])
                     continue
                 cell = row[scenario]
                 links = []
                 for column, item in zip(fields, row):
                     if (column in (scene_field, "功能", "共享规则", "归属", "对应功能或共享规则") or
                             GROUP_LABEL.match(rendered_text(item))):
-                        links.extend(links_in(item))
+                        links.extend(named_links(item))
                 roles = {href: classify(href) for href in dict.fromkeys(links + group)}
-                reverse = candidates(rendered_text(row[identifier]), namespace) if identifier is not None else {}
-                if case_rows is not None and identifier is not None:
+                reverse = candidates(rendered_text(row[identifier]), namespace)
+                if case_rows is not None:
                     case_rows.append(dict(line=cell.map[0]+1, case=rendered_text(row[identifier]),
                                           targets=list(roles), reverse=list(reverse.values())))
                 valid = [(kind, owner) for kind, owner in roles.values() if kind]
@@ -213,10 +196,14 @@ def external_case_references(tokens, module, definition_scope):
                     hrefs.add(node.attrGet("href"))
                 elif node.type in ("text", "code_inline"):
                     # A test filter, source path or command is not a design-case citation.
-                    if node.type == "code_inline" and not re.fullmatch(CASE, node.content):
+                    if node.type == "code_inline" and not (CASE_LITERAL.fullmatch(node.content)
+                                                           or CASE_RANGE.fullmatch(node.content)):
                         continue
-                    for match in CASE_ID.finditer(node.content):
-                        prefix, category = match[1].rstrip("-").rsplit("-", 1)
+                    prefixes = {m[1] for m in CASE_ID.finditer(CASE_RANGE.sub(" ", node.content))}
+                    for span in CASE_RANGE.finditer(node.content):
+                        prefixes.update((span[1], span[3]))
+                    for part in prefixes:
+                        prefix, category = part.rstrip("-").rsplit("-", 1)
                         if prefix != module:
                             references.add((prefix, category))
         if not references:

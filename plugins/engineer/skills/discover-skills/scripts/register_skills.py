@@ -8,13 +8,17 @@ Python 3.9+ and PyYAML. Use --dry-run for a read-only preview.
 
 import argparse
 import errno
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import stat
 import sys
 
-from scan_skills import Scanner, yaml
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+from scan_skills import HOST_DIRS, Scanner, read_manifest, yaml
 
 
 TARGETS = {"codex": (".agents", "skills"), "claude": (".claude", "skills")}
@@ -25,27 +29,76 @@ def contained(path, root):
     return path == root or root in path.parents
 
 
-def destination_parent(project, agent, dry_run):
-    """Resolve/create the selected project directory without escaping it."""
+def resolve_destination(project, agent):
+    """Follow existing components strictly, allowing only absent directories."""
     current = project
     for part in TARGETS[agent]:
         candidate = current / part
-        if not os.path.lexists(candidate) and not dry_run:
-            try:
-                candidate.mkdir()
-            except FileExistsError:
-                # Another registration may have created the same directory.
-                pass
-        if os.path.lexists(candidate):
-            real = candidate.resolve(strict=True)
-            if not real.is_dir():
-                raise NotADirectoryError(str(candidate))
-            if not contained(real, project):
-                raise ValueError("Discovery directory resolves outside the project: " + str(candidate))
-            current = real
-        else:
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
             current = candidate
+            continue
+        current = candidate.resolve(strict=True)
+        if not stat.S_ISDIR(current.stat().st_mode):
+            raise NotADirectoryError(str(current))
+        if current == project or not contained(current, project):
+            raise ValueError(f"Discovery path must be below the project root: {candidate} -> {current}")
     return current
+
+
+def inside_global_skills(parent, host):
+    """Check filesystem identity as well as spelling on case-insensitive volumes."""
+    root = (host / "skills").resolve()
+    if contained(parent, root):
+        return True
+    if len(root.parts) > len(parent.parts):
+        return False
+    candidate = Path(*parent.parts[:len(root.parts)])
+    try:
+        return candidate.samefile(root)
+    except (FileNotFoundError, NotADirectoryError):
+        # The skills directory may not exist yet. Check its physical parent
+        # before allowing mkdir through an alias of the global config path.
+        try:
+            return candidate.name == root.name and candidate.parent.samefile(root.parent)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+
+
+def destination_parent(project, agent, dry_run):
+    """Authorize the physical destination before creating or cleaning it."""
+    parent = resolve_destination(project, agent)
+    home = Path.home()
+    global_hosts = [home / name for name in HOST_DIRS]
+    global_hosts.extend(Path(os.environ[var]).expanduser()
+                        for var in ("CODEX_HOME", "CLAUDE_CONFIG_DIR") if os.environ.get(var))
+    if any(inside_global_skills(parent, host) for host in global_hosts):
+        raise ValueError(f"Refusing to modify a global discovery directory: {parent}")
+
+    # An alias within the project is not itself proof of ownership. Allow
+    # a shared skills directory only when both standard host paths select it.
+    if parent != project.joinpath(*TARGETS[agent]):
+        other = "claude" if agent == "codex" else "codex"
+        if parent.name != "skills" or resolve_destination(project, other) != parent:
+            raise ValueError(f"Unrecognized discovery directory alias: {parent}")
+    if not dry_run:
+        parent.mkdir(parents=True, exist_ok=True)
+        if destination_parent(project, agent, dry_run=True) != parent:
+            raise ValueError(f"Discovery directory changed during registration: {parent}")
+    return parent
+
+
+def verify_entry(directory, skill):
+    """Check both the selected directory and its actual readable manifest."""
+    source = Path(skill["skill_dir"])
+    manifest = Path(skill["skill_path"])
+    if directory.resolve(strict=True) != source or manifest.parent != source:
+        raise ValueError("Entry no longer resolves to the scanned source")
+    if not stat.S_ISREG(manifest.stat().st_mode):
+        raise ValueError("Source manifest is no longer a regular file")
+    if sha256(read_manifest(directory, manifest)).hexdigest() != skill["manifest_sha256"]:
+        raise ValueError("Source manifest changed after scanning")
 
 
 def existing_status(destination, source):
@@ -64,7 +117,7 @@ def invalid_link_reason(link):
     """Identify stale skill links; access errors are not proof of invalidity."""
     try:
         target = link.resolve(strict=True)
-        if not target.is_dir():
+        if not stat.S_ISDIR(target.stat().st_mode):
             return "Target is not a skill directory"
         manifests = [p for p in target.iterdir() if p.name.lower() == "skill.md"]
         if not manifests:
@@ -112,7 +165,7 @@ def cleanup_links(project, agents, dry_run=False):
                 if not reason:
                     continue
                 action = {"name": entry.name, "agent": agent, "entry": str(logical / entry.name),
-                          "old_target": target, "reason": reason}
+                          "real_entry": str(entry), "old_target": target, "reason": reason}
                 if dry_run:
                     planned.add(str(entry))
                     action["status"] = "would_remove"
@@ -121,7 +174,8 @@ def cleanup_links(project, agents, dry_run=False):
                     now = entry.lstat()
                     if (not stat.S_ISLNK(now.st_mode) or
                             (now.st_dev, now.st_ino) != (before.st_dev, before.st_ino) or
-                            os.readlink(entry) != target or not invalid_link_reason(entry)):
+                            os.readlink(entry) != target or not invalid_link_reason(entry) or
+                            destination_parent(project, agent, dry_run=True) != parent):
                         action.update(status="skipped", reason="Entry changed during cleanup; left untouched")
                     else:
                         entry.unlink()
@@ -141,7 +195,7 @@ def register(report, project_root, agents, dry_run=False, planned_removals=()):
     actions = []
     result = {"dry_run": dry_run, "agents": list(agents), "actions": actions}
     try:
-        project = Path(project_root).resolve(strict=True)
+        project = Path(project_root).expanduser().resolve(strict=True)
         if not project.is_dir():
             raise NotADirectoryError(str(project))
         if project == Path(project.anchor) or project == Path.home().resolve():
@@ -169,6 +223,7 @@ def register(report, project_root, agents, dry_run=False, planned_removals=()):
                 # sources share a name or live outside the new-link scope.
                 parent = destination_parent(project, agent, dry_run=True)
                 destination = parent / name
+                action["real_entry"] = str(destination)
                 projected = dry_run and destination in projected_entries
                 existing = projected_entries.get(destination) if projected else None
                 if not projected and not (dry_run and str(destination) in planned_removals):
@@ -176,7 +231,8 @@ def register(report, project_root, agents, dry_run=False, planned_removals=()):
                         existing = destination.resolve(strict=True)
                 if existing is not None:
                     matching = next((s for s in skills if Path(s["skill_dir"]) == existing), None)
-                    if matching and Path(matching["skill_path"]).is_file():
+                    if matching:
+                        verify_entry(existing if projected else destination, matching)
                         action.update(status="unchanged", source=str(existing),
                                       reason="Entry already resolves to this source" if not projected
                                       else "An earlier preview action provides this entry")
@@ -192,32 +248,30 @@ def register(report, project_root, agents, dry_run=False, planned_removals=()):
                 skill = skills[0]
                 source = Path(skill["skill_dir"])
                 action["source"] = str(source)
-                if not any(contained(source, root) for root in roots):
+                if not any(contained(source, root) and contained(Path(skill["skill_path"]), root) for root in roots):
                     action.update(status="skipped", reason="New registration requires the source in explicit scan roots; use --library-root")
                     continue
                 # Verify the source still exists before creating any target.
-                if not Path(skill["skill_path"]).is_file() or source.resolve(strict=True) != source:
-                    raise ValueError("Source changed or disappeared after scanning")
+                verify_entry(source, skill)
                 relative = os.path.relpath(source, parent)
                 action["relative_target"] = relative
                 if dry_run:
                     action["status"] = "would_create"
                     projected_entries[destination] = source
                     continue
-                parent = destination_parent(project, agent, dry_run=False)
-                destination = parent / name
-                relative = os.path.relpath(source, parent)
-                action["relative_target"] = relative
+                if destination_parent(project, agent, dry_run=False) != parent:
+                    raise ValueError("Discovery directory changed after preview")
                 try:
                     destination.symlink_to(relative, target_is_directory=True)
                 except FileExistsError:
                     present = existing_status(destination, source)
                     if present:
+                        if present[0] == "unchanged":
+                            verify_entry(destination, skill)
                         action.update(status=present[0], reason=present[1])
                         continue
                     raise
-                if destination.resolve(strict=True) != source:
-                    raise ValueError("Created link did not resolve to the selected source")
+                verify_entry(destination, skill)
                 action["status"] = "created"
             except (OSError, RuntimeError, ValueError) as error:
                 action.update(status="error", reason=str(error))
@@ -231,19 +285,22 @@ def register(report, project_root, agents, dry_run=False, planned_removals=()):
 
 
 def synchronize(project_root, agents, library_roots=(), excludes=(), dry_run=False):
-    """Clean first, then scan so removed links do not leave stale diagnostics."""
+    """Complete a read-only scan before the first filesystem mutation."""
     try:
-        project = Path(project_root).resolve(strict=True)
+        project = Path(project_root).expanduser().resolve(strict=True)
         if not project.is_dir():
             raise NotADirectoryError(str(project))
         if project in {Path(project.anchor), Path.home().resolve()}:
             raise ValueError("Choose a project directory, not the filesystem root or home directory")
     except (OSError, RuntimeError, ValueError) as error:
         return {"ok": False, "error": str(error)}
-    cleanup, blocked, planned = cleanup_links(project, agents, dry_run)
     scanner = Scanner(excludes)
     for root in [project] + list(library_roots):
         scanner.scan_root(root)
+    cleanup, blocked, planned = cleanup_links(project, agents, dry_run)
+    if any(action["status"] == "removed" for action in cleanup):
+        # Discard stale diagnostics and aliases only after confirmed removals.
+        scanner = scanner.refreshed()
     report = scanner.result()
     registration = register(report, project, [a for a in agents if a not in blocked], dry_run, planned)
     registration["agents"] = list(agents)

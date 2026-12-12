@@ -4,5 +4,17 @@
 
 ```text
 /inspector:validator 按 design-doc/orders/index.md 验收订单查询
+/inspector:validator 提交前只复核暂存区，确认新增文件和测试齐全
 /inspector:validator 只复核订单查询的错误处理，不作正式验收
 ```
+
+审查 PR 时提供比较基线和候选版本。只要求评审时不写报告或验收状态。正式交验会在同一版本核对变更覆盖、设计契约、实际测试和报告证据。
+
+```text
+/inspector:validator 只评审本地 main 到 feature/orders 的完整变更，不执行测试
+/inspector:validator 验收自 HEAD 起的整份工作树改动，包括未跟踪的新文件
+```
+
+[分批审查与复验](references/change-review.md)使用 Python 3.9+ 和 Git，本地读取差异，无需接入托管平台或外部评审服务。工具不可用时保留同等覆盖证据及未核实范围。
+
+完整自动核查另需 designer 提供设计底表。`markdown-it-py` 由[共享工具环境](../../README.md#python-工具环境)准备。复验时提供上轮对账文件、指纹及原始发现，不能用新的首验跳过历史问题。

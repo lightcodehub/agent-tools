@@ -1,0 +1,6 @@
+# Shared by every installed skill. Only exact versions and the Python 3.9 split.
+markdown-it-py==3.0.0 ; python_version < "3.10"
+markdown-it-py==4.0.0 ; python_version >= "3.10"
+mdurl==0.1.2
+PyYAML==6.0.3 ; python_version < "3.10"
+PyYAML==6.0.4 ; python_version >= "3.10"

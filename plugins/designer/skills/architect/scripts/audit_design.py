@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 import re
 import sys
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
 sys.dont_write_bytecode = True
 from document_format import check_objects, project_file_references
@@ -21,13 +21,14 @@ from design_header import check_header, header_schema, title_of
 from case_locations import check_cases, definition_role, external_case_references
 from rendered_prose import collect_declarations, parse_tokens, review_rendering
 from read_section import sections
-from table_headers import scan, visible_lines
+from table_headers import document_links, module_link_problem, no_risk, scan, split_link, visible_lines
 
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
-# Brackets in inline code are part of the label (for example, a slice type).
-LINK = re.compile(r"\[((?:`[^`\n]*`|\\.|[^\[\]\\`\n])+)\]\(([^()\s]+)\)")
 BARE = re.compile(r"§\s*\d+(?:\.\d+)*(?:\s*[/、,，]\s*§?\s*\d+(?:\.\d+)*)*")
+DEPENDENCY_FIELDS = ("依赖模块", "预期用途", "关联接口或类型")
+
+
 def infer_template(path):
     if path == Path("index.md"):
         return "design-index.md"
@@ -45,12 +46,13 @@ def section_key(title):
     return num[1] if num else title.split("（")[0].strip()
 
 
-def schema(text):
-    heads, tables = scan(text)
+def schema(text, name):
+    tokens = parse_tokens(text)
+    heads, tables = scan(text, tokens=tokens)
     fixed = defaultdict(list)
     heading_at = {h["line"]: h for h in heads}
     current = ""
-    for n, line in visible_lines(text):
+    for n, line in visible_lines(text, tokens=tokens):
         if n in heading_at:
             current = section_key(heading_at[n]["title"])
         label = re.match(r"^(?:- )?\*\*([^*]+)\*\*\s*[:：]", line)
@@ -61,15 +63,23 @@ def schema(text):
     for table in tables:
         if "测试场景" in table["fields"] and "类型" in table["fields"] and table["rows"]:
             case_types = table["rows"][0][1][table["fields"].index("类型")].strip("{} ").split("/")
-    return dict(headings=[h["title"] for h in heads if h["level"] >= 2], fixed_labels=fixed,
+    return dict(name=name, header_fields=header_schema(tokens),
+                top=[h["title"] for h in heads if h["level"] == 2 and "按需" not in h["title"] and name != "visual-spec.md"],
+                headings=[h["title"] for h in heads if h["level"] >= 2], fixed_labels=fixed,
                 case_types=case_types, tables=[dict(section=t["section"][1:], fields=t["fields"]) for t in tables])
 
 
-def audit(text, spec):
-    heads, tables = scan(text)
+def audit(text, spec, tokens, file):
+    table_issues = []
+    heads, tables = scan(text, tokens=tokens, issues=table_issues)
     issues = defaultdict(list)
     contracts = []
     shared_entries = defaultdict(list)
+    models = defaultdict(list)
+    for model in spec.get("tables", []):
+        if model["section"]:
+            models[section_key(model["section"][-1])].append(model["fields"])
+    present = set()
     if spec.get("name") == "design-module.md":
         for heading in heads:
             if re.fullmatch(r"(?:[0-9.]+\s+)?实现映射(?:[（(].*[）)])?", heading["title"]):
@@ -80,55 +90,81 @@ def audit(text, spec):
             issues["section_missing_or_renamed"].append(dict(expected=title, actual=observed.get(section_key(title))))
     for t in tables:
         header = t["fields"]
-        where = t["section"][-1] if t["section"] else ""
+        # A group heading does not change the enclosing template section.
+        where = next((s for s in reversed(t["section"]) if section_key(s) in models),
+                     t["section"][-1] if t["section"] else "")
         key = section_key(where)
+        present.add((key, tuple(header)))
         # A numbered section may contain several alternative or conditional tables.
         # List expectations for comparison; matching the table's shape is not proof of applicability.
-        candidates = [s["fields"] for s in spec.get("tables", []) if s["section"] and section_key(s["section"][-1]) == key]
+        candidates = models.get(key)
         if candidates and header not in candidates:
             issues["compare_table_to_template"].append(dict(line=t["line"], section=where, actual=header, expected=candidates))
+        index = "API 定义" in header and "功能" in header
+        binding = spec.get("name") == "design-module.md" and (
+            key == "1.1" or all(field in header for field in DEPENDENCY_FIELDS))
+        dependency = binding or any(word in where for word in ("依赖", "调用方", "契约归属"))
+        if index:
+            target_column = header.index("API 定义")
+        elif binding:
+            target_column = header.index("关联接口或类型") if "关联接口或类型" in header else 2
+        else:
+            target_column = None
         for n, row in t["rows"]:
+            if spec.get("name") == "design-index.md" and key == "3.1" and "模块标识" in header:
+                col = header.index("模块标识")
+                cells = t["links"][n]
+                problem = module_link_problem(cells[col] if col < len(cells) else [], file)
+                if problem:
+                    table_issues.append(dict(line=n, problem=problem))
             if len(row) != len(header):
                 issues["table_width"].append(n)
             for column, value in enumerate(row):
                 if BARE.fullmatch(value.strip("*` ")):
                     issues["bare_section_reference"].append(dict(line=n, section=where, column=column+1, value=value))
-            index = 'API 定义' in header and '功能' in header
-            dependency = any(word in where for word in ("依赖", "调用方", "契约归属"))
             if not (dependency or index):
                 continue
-            if spec.get("name") == "design-module.md":
-                target_cell = row[-1] if key == "1.1" and len(row) == 3 else None
-                if index and len(row) > header.index("API 定义"):
-                    target_cell = row[header.index("API 定义")]
-                for _, href in LINK.findall(target_cell or ""):
-                    url = urlsplit(href)
+            cells = t["links"][n]
+            links = [dict(column=column, label=label, href=href)
+                     for column, cell in enumerate(cells, 1) for label, href in cell]
+            targets = cells[target_column] if target_column is not None and target_column < len(cells) else []
+            if spec.get("name") == "design-module.md" and target_column is not None:
+                if not targets:
+                    issues["verify_design_definition_target"].append(dict(line=n, column=target_column+1))
+                for _, href in targets:
+                    url = split_link(href)
+                    if url is None:
+                        continue
                     line_anchor = re.fullmatch(r"L\d+(?:[-:]L?\d+)?", url.fragment)
                     if line_anchor or (url.path and not url.fragment and not url.scheme and not url.netloc):
                         issues["verify_design_definition_target"].append(dict(line=n, href=href))
-            links = [dict(label=m[1], href=m[2]) for value in row for m in LINK.finditer(value)]
-            contracts.append(dict(line=n, section=where, fields=row, links=links))
-            if index and len(row) > header.index("API 定义"):
-                for _, href in LINK.findall(row[header.index("API 定义")]):
+            entry = dict(line=n, section=where, fields=row, links=links)
+            if binding:
+                purpose = header.index("预期用途") if "预期用途" in header else 1
+                entry["binding"] = dict(column=target_column+1, purpose=row[purpose] if purpose < len(row) else "")
+            contracts.append(entry)
+            if index:
+                for _, href in targets:
                     shared_entries[href].append((n,row[0]))
     # Report absent template tables as review items. Optional sections and substituted
     # project templates still require an applicability decision by the reviewer.
-    present = {(section_key(t["section"][-1]) if t["section"] else "", tuple(t["fields"])) for t in tables}
+    visible = dict(visible_lines(text, tokens=tokens))
+    no_risks = spec.get("name") == "design-index.md" and no_risk(heads, visible)
     for expected in spec.get("tables", []):
+        if no_risks and expected["section"] and section_key(expected["section"][-1]) == "6.1":
+            continue
         if expected["section"] and (section_key(expected["section"][-1]), tuple(expected["fields"])) not in present:
             issues["verify_missing_or_conditional_table"].append(expected)
     # Keep a sparse projection so independently installed skills scan exactly the
     # same visible prose without maintaining two Markdown parsers.
-    visible = dict(visible_lines(text))
-    object_findings = check_objects(text, visible, spec.get("name"), tables)
+    object_findings = check_objects(text, visible, spec.get("name"), tables, heads)
+    object_findings.extend(dict(line=i["line"], rule="表格待核实", detail=i["problem"]) for i in table_issues)
     prose_overrides = {n: visible.get(n, "") for n, line in enumerate(text.splitlines(), 1)
                        if visible.get(n, "") != line}
-    locators = [dict(line=n, label=m[1], href=m[2]) for n, line in visible.items()
-                for m in LINK.finditer(line) if "#" in m[2]]
     return dict(template=spec.get("name"), object_findings=object_findings, prose_overrides=prose_overrides, headings=heads,
                 tables=[dict(line=t["line"], section=t["section"], fields=t["fields"],
                              rows=[n for n,_ in t["rows"]]) for t in tables],
-                format=issues, contracts=contracts, locators=locators,
+                format=issues, contracts=contracts, locators=[],
                 shared_entries={k:v for k,v in shared_entries.items() if len(v)>1})
 
 
@@ -146,15 +182,7 @@ def main():
     files = [root / name for name in args.file] if args.file else sorted(root.rglob("*.md"))
     if not files or any(not f.resolve().is_relative_to(root) or not f.is_file() for f in files):
         parser.error("expected Markdown files within the authorized design directory")
-    specs = {}
-    for f in ASSETS.glob("*.md"):
-        text = f.read_text(encoding="utf-8")
-        spec = schema(text)
-        spec["header_fields"] = header_schema(parse_tokens(text))
-        heads, _ = scan(text)
-        spec.update(name=f.name, top=[h["title"] for h in heads if h["level"]==2
-                                     and "按需" not in h["title"] and f.name!="visual-spec.md"])
-        specs[f.name] = spec
+    specs = {f.name: schema(f.read_text(encoding="utf-8"), f.name) for f in ASSETS.glob("*.md")}
     docs = {}
     anchor_cache = {}
     contents = {}
@@ -177,12 +205,17 @@ def main():
                            if re.fullmatch(r"[A-Z][A-Za-z0-9_-]*[a-z][A-Za-z0-9_-]*", p.name) and p.is_file())
     @lru_cache(maxsize=None)
     def link_target(source, href):
-        url = urlsplit(href)
-        if url.scheme or url.netloc or not url.fragment or Path(unquote(url.path)).is_absolute():
+        url = split_link(href)
+        if not url or url.scheme or url.netloc or Path(unquote(url.path)).is_absolute():
             return None, []
-        target = (source.parent / unquote(url.path)).resolve() if url.path else source
-        if not target.is_relative_to(root) or target.suffix != ".md" or read_document(target) is None:
+        try:
+            target = (source.parent / unquote(url.path)).resolve() if url.path else source
+            if not target.is_relative_to(root) or target.suffix.lower() != ".md" or read_document(target) is None:
+                return None, []
+        except (OSError, RuntimeError, ValueError):
             return None, []
+        if not url.fragment:
+            return target, []
         if target not in anchor_cache:
             try:
                 anchors = defaultdict(list)
@@ -221,6 +254,10 @@ def main():
         rendering, render_findings, blocks = review_rendering(text, include_nodes=args.view == "rendered",
                     project_names=project_names, spec=specs.get(template), tokens=tokens, declarations=declarations)
         render_findings.extend(check_header(file, root, tokens, specs.get(template), parent_title))
+        links = list(document_links(tokens, text))
+        for line, _, href in links:
+            if split_link(href) is None:
+                render_findings.append(dict(line=line, rule="链接地址无效", detail=href))
         if template == "design-module.md":
             @lru_cache(maxsize=None)
             def classify(href):
@@ -251,24 +288,38 @@ def main():
         if args.view == "rendered":
             docs[name] = dict(rendering=rendering, findings=render_findings, blocks=blocks)
             continue
-        doc = audit(text, specs.get(infer_template(Path(name)), {}))
+        doc = audit(text, specs.get(template, {}), tokens, file)
         doc["rendering"] = rendering
         if template == "design-module.md":
             doc["case_rows"] = case_rows
         doc["object_findings"].extend(render_findings)
         if doc["template"] in ("design-module.md", "design-index.md"):
-            doc["object_findings"].extend(project_file_references(dict(visible_lines(text)), file, root, LINK))
-        # Resolve each indexed contract to its actual heading for source-side review.
+            doc["object_findings"].extend(project_file_references(dict(visible_lines(text, tokens)), file, root, links))
+        # Snapshot direct design links in prose as well as in indexed contracts.
+        # A target document is fingerprinted, not implicitly added to the review scope.
+        resolved = {}
+        for line, label, href in links:
+            url = split_link(href)
+            if url and not url.fragment and not unquote(url.path).lower().endswith(".md"):
+                continue
+            target, matches = link_target(file, href)
+            info = {}
+            if target is None:
+                info["target_review"] = "目标未纳入快照，核实链接、设计目录边界或外部版本"
+            else:
+                info["target"] = str(target.relative_to(root))
+                if url.fragment:
+                    info["headings"] = ([(path[-1]["start"], path[-1]["heading"]) for path in matches]
+                                        if matches is not None else None)
+                    if not matches or len(matches) != 1:
+                        info["target_review"] = "锚点未唯一定位，按实际渲染结果核实"
+            if "target_review" in info:
+                doc["format"]["verify_unresolved_locator"].append(dict(line=line, href=href, reason=info["target_review"]))
+            doc["locators"].append(dict(line=line, label=label, href=href, **info))
+            resolved[href] = info
         for entry in doc["contracts"]:
             for link in entry["links"]:
-                url = urlsplit(link["href"])
-                if url.scheme or url.netloc or not url.fragment:
-                    continue
-                target, matches = link_target(file, link["href"])
-                if target is None:
-                    link["target_review"]="outside design directory or unavailable"
-                    continue
-                link["headings"] = [(path[-1]["start"], path[-1]["heading"]) for path in matches] if matches is not None else None
+                link.update(resolved.get(link["href"], {}))
         if args.view == "format":
             if doc["object_findings"]:
                 docs[name] = doc["object_findings"]
@@ -288,7 +339,7 @@ def main():
         return int(any(not doc["rendering"]["parser"] for doc in docs.values()))
     output = dict(templates=specs if args.view == "inventory" else list(specs), documents=docs)
     if args.view == "inventory":
-        output["snapshot"] = dict(scope="all" if args.all else "files", sha256=hashes)
+        output["snapshot"] = dict(version=2, scope="all" if args.all else "files", sha256=hashes)
     if args.view == "format":
         print(json.dumps(docs, ensure_ascii=False, indent=2))
         return int(bool(docs))

@@ -30,4 +30,4 @@ Markdown 使用根 `.prettierrc.json` 的紧凑格式，不填充表格列宽；
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s plugins/engineer/skills/discover-skills/scripts/tests -q
 ```
 
-脚本依赖见 `plugins/engineer/skills/discover-skills/scripts/requirements.txt`。
+完整工具依赖见 `scripts/requirements.txt`。用工具虚拟环境的解释器执行 `python3 -B scripts/validate.py`，覆盖各插件脚本、跨插件副本及注册回归。验证驱动源码保存在 `scripts/`，生成的样例和结果只进临时目录。

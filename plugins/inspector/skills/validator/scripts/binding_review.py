@@ -2,7 +2,9 @@
 from pathlib import Path
 from posixpath import normpath
 import re
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
+
+from table_headers import split_link
 
 
 def dependency_rows(docs):
@@ -10,9 +12,10 @@ def dependency_rows(docs):
         if doc['template'] != 'design-module.md':
             continue
         for row in doc['contracts']:
-            if re.match(r'^1\.1(?:\s|[.、])', row['section']) and len(row['fields']) == 3:
-                targets = list({link['href']: link for link in row['links']
-                                if '](' + link['href'] + ')' in row['fields'][2]}.values())
+            if 'binding' in row:
+                column = row['binding']['column']
+                targets = list({(link['label'], link['href']): link for link in row['links']
+                                if link['column'] == column}.values())
                 yield filename, row, targets
 
 
@@ -54,24 +57,39 @@ def binding_items(docs, project, paths):
     for filename, row, targets in entries:
         module = Path(filename).parent.name
         target_info = []
+        names = {}
+        for link in targets:
+            names.setdefault(link['href'], set()).add(link['label'])
         for link in targets:
             provider, symbol = provider_symbol(filename, link)
             info = dict(label=link['label'], href=link['href'])
+            review = []
+            if len(names[link['href']]) > 1:
+                review.append('不同声明指向同一目标，分别核实定义与调用')
+            if link.get('target_review'):
+                review.append(link['target_review'])
             if module in sources and symbol:
                 hits = symbol_hits(sources[module], symbol)
                 info['caller_candidates'] = hits
                 if not hits:
-                    info['review'] = '当前使用方路径未定位到所列符号，追查装配、别名、转发和实际使用的同提供方定义'
+                    review.append('当前使用方路径未定位到所列符号，追查装配、别名、转发和实际使用的同提供方定义')
                     info['other_provider_candidates'] = {
                         name: evidence for name in sorted(providers[provider] - {symbol})
                         if (evidence := symbol_hits(sources[module], name))}
+            if review:
+                info['review'] = '；'.join(review)
             target_info.append(info)
-        yield dict(id=f"{filename}:{row['line']}:契约行", module=module,
-                   purpose=row['fields'][1], targets=target_info)
+        item = dict(id=f"{filename}:{row['line']}:契约行", module=module,
+                    purpose=row['binding']['purpose'], targets=target_info)
+        if not targets:
+            item['review'] = '未定位到关联接口或类型的链接，核实本行声明与定义'
+        yield item
 
 
 def provider_symbol(filename, link):
-    url = urlsplit(link['href'])
+    url = split_link(link['href'])
+    if not url:
+        return None, ''
     path = normpath(str(Path(filename).parent / unquote(url.path))) if url.path else filename
     label = link['label'].strip('` ').split('(')[0]
     name = re.search(r'([^\W\d]\w*)$', label)

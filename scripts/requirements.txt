@@ -1,0 +1,2 @@
+-r ../plugins/designer/skills/architect/scripts/requirements.txt
+-r ../plugins/engineer/skills/discover-skills/scripts/requirements.txt

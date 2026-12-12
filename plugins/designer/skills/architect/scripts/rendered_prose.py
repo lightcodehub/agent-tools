@@ -1,14 +1,10 @@
 """Read the GFM inline nodes actually rendered in paragraphs, headings and table cells."""
 import re
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
+from table_headers import parse_markdown as parse_tokens, split_link
 from rendered_literals import example_boundary, expression_boundary, split_invocation
 from rendered_literals import collect_declarations, exposed_chords, literal_candidates, rendered_text, table_roles
-
-try:
-    from markdown_it import MarkdownIt
-except ImportError:
-    MarkdownIt = None
 
 
 TICKS = re.compile(r"`+")
@@ -22,7 +18,7 @@ JOINED = re.compile(TECHNICAL + r"\s+(?:与|和|或|以及|versus|rather than)\s
 # Distinctive spellings can be reviewed even when every occurrence was left unformatted.
 TECHNICAL_TEXT = re.compile(
     r"(?<![A-Za-z0-9_])(?:[a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+|"
-    r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*-(?:UT|IT)-[0-9]+|"
+    r"(?<![\w.-])\w+(?:[.-]\w+)*?-(?:UT|IT)-[0-9]{3,}(?!\w)|"
     r"[A-Za-z][A-Za-z0-9_-]*(?:\.[a-zA-Z][a-zA-Z0-9_-]*)+|"
     r"(?<![A-Za-z0-9_-])-[a-zA-Z](?![a-zA-Z0-9_-])|"
     r"[a-zA-Z][a-zA-Z0-9]*(?=\s*(?:字段|参数名|配置项名)))(?![A-Za-z0-9_])"
@@ -108,8 +104,8 @@ def template_rendering(tokens, spec):
                     continue
                 for row in table["rows"][1:]:
                     cell = row[fields.index(column)]
-                    fragments = [unquote(urlsplit(n.attrGet("href")).fragment) for n in cell.children
-                                 if n.type == "link_open"]
+                    fragments = [unquote(url.fragment) for n in cell.children
+                                 if n.type == "link_open" and (url := split_link(n.attrGet("href") or ""))]
                     if not any(f and not re.match(r"^(?:[1-9][-、]|10-验收|11-未决)", f) for f in fragments):
                         findings.append(dict(line=cell.map[0]+1, rule=column+"定位待核实",
                                              detail=column+"应定位具体设计；公共准备、模块回归或跨模块交付按实际对象核实。"))
@@ -147,23 +143,14 @@ def protocol_tables(tokens, tables, models, start, end):
     return findings
 
 
-def parse_tokens(text):
-    if MarkdownIt is None:
-        return None
-    # Keep escapes and entities distinct from raw punctuation. Table cell maps
-    # identify the original row in the same tree used for all following checks.
-    parser = MarkdownIt("commonmark", {"html": True}).enable(["table", "strikethrough"]).disable("text_join")
-    return parser.parse(text)
-
-
 def review_rendering(text, include_nodes=False, project_names=(), spec=None, tokens=None, declarations=None):
-    if MarkdownIt is None:
+    if tokens is None:
+        tokens = parse_tokens(text)
+    if tokens is None:
         return {"parser": None, "blocks": 0}, [dict(
             line=1, rule="正文渲染未核验",
             detail="当前 Python 未提供 markdown-it-py。使用已具备该包的解释器重跑，或用项目 GFM 渲染器逐文件对照成稿。")], []
 
-    if tokens is None:
-        tokens = parse_tokens(text)
     if declarations is None:
         declarations = collect_declarations([tokens])
     roles = table_roles(tokens)

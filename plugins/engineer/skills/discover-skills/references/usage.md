@@ -1,33 +1,38 @@
 # 发现与注册用法
 
-由用户主动执行一次：清理所选 agent 的失效入口，扫描项目已有 skill，并立即创建缺少的项目级相对软链接。重复调用跳过已正确注册的入口，不写缓存或状态记录；不与每次编码任务绑定。
+由用户主动执行一次，扫描项目已有 skill，清理所选 agent 的失效入口，并创建缺少的项目级相对软链接。重复调用跳过已正确注册的入口，不写扫描缓存或注册状态记录，不与每次编码任务绑定。
 
 ## 运行条件
 
-需要 Python 3.9+ 和 PyYAML（`scripts/requirements.txt`）。优先使用已有可用环境；缺少依赖时按项目环境约定处理，不自动改业务依赖清单。找不到 Python 或安装受阻时报告具体原因。
+启动器按[工具环境](../../../README.md#python-工具环境)规则准备 Python 3.9+ 和 [PyYAML](../scripts/requirements.txt)。使用外部解释器时需已具备 PyYAML。缺少运行条件时报告具体原因，不改业务依赖。
 
-脚本路径按本 skill 的真实目录定位，项目根目录显式传入：
+`skill_dir` 为本 skill 的真实目录，`project_root` 为项目绝对根目录。按目标选择以下一条命令。
 
 ```sh
-python3 <skill-dir>/scripts/register_skills.py <project-root> --agent codex
-python3 <skill-dir>/scripts/register_skills.py <project-root> --agent claude
-python3 <skill-dir>/scripts/register_skills.py <project-root> --agent both
+sh "$skill_dir/scripts/run" register_skills.py "$project_root" --agent codex
+sh "$skill_dir/scripts/run" register_skills.py "$project_root" --agent claude
+sh "$skill_dir/scripts/run" register_skills.py "$project_root" --agent both
 ```
 
-`--agent` 必须明确；skill 未收到目标参数时采用当前宿主。脚本默认立即清理并注册，只有用户要求预览才加 `--dry-run`。先清理再扫描，已清理入口不会残留为本轮扫描错误；无需先单独运行扫描，再让模型逐条创建链接。
+`--agent` 必须明确，skill 未收到目标参数时采用当前宿主。脚本先只读扫描、检查清单，再清理并注册。若实际移除了入口，会刷新扫描结果，避免遗留已清理入口的错误。单份清单有误时仍处理其他合格来源，最终以 JSON 返回动作和诊断。
 
 - `--library-root <库目录>`：定向补扫项目外或默认排除目录中的相关库，可重复指定。
 - `--exclude-dir <目录名>`：额外排除目录遍历，可重复指定。若排除目录本身是 `skills/` 下的 skill，仍读取其直接入口，不递归扫描内部资源。
-- `--dry-run`：输出清理与注册计划，不创建目录或链接，也不删除链接。由于现场没有实际清理，扫描诊断仍会显示失效入口，可因此返回退出码 1。
-- `scripts/scan_skills.py <project-root>`：仅需只读诊断时使用的底层扫描工具。
+- 只读预览用 `sh "$skill_dir/scripts/run" --no-install register_skills.py "$project_root" --agent codex --dry-run`。`--no-install` 只限制工具环境，`--dry-run` 只输出计划，不创建或清理项目入口。扫描诊断仍会显示失效入口，可因此返回退出码 1。
+- 仅需只读诊断时运行 `sh "$skill_dir/scripts/run" --no-install scan_skills.py "$project_root"`。
 
 ## 扫描与注册范围
 
 扫描项目中的 `SKILL.md`（文件名大小写不敏感），覆盖未注册的随库 skill。默认排除 Git 数据、依赖缓存、虚拟环境、构建输出等，实际列表随结果返回；显式的 `--library-root` 可作为独立根目录扫描。
 
-脚本解析 skill 元信息并检查正文非空，不读取所有业务源码，也不执行发现的 skill。宿主扩展字段不会仅因不在通用字段白名单中而被拒绝。无效 YAML、必填字段错误、名称与源目录不一致、正文缺失或仅含空白等会报告诊断，不注册这些来源。空正文诊断为 `body_empty`；这只是结构检查，不证明正文语义完整或其指令可执行。
+脚本解析 skill 元信息并检查正文非空，不读取所有业务源码，也不执行发现的 skill。以下结构问题按来源报告，相关来源不注册。
 
-标准 skill 入口和 `skills/` 中的软链接会解析到真实文件去重；任意业务目录链接不自动递归跟随。需要扫描的链接库应通过 `--library-root` 指定。新建注册的真实源必须在显式扫描根目录内；已有正确入口即使指向根目录外也保持 unchanged，但不会据此自动注册给尚无入口的其他平台。
+- 无效 YAML、重复映射键和无法构造的值（如无效日期）记为 `frontmatter_invalid`。诊断不回显原始 YAML 值。
+- `name` 与真实源目录同名，`description` 非空。按[编写指南](../../developer/references/skill-writing-guide.md)检查通用字段。`license`、`compatibility`、`allowed-tools` 如有声明须为非空字符串，`compatibility` 最长 500 字符，`metadata` 是字符串到字符串的映射。可选字段错误记为 `optional_field_invalid`。保留 `when_to_use`、`argument-hint`、`effort` 等宿主扩展，不由通用字段检查判断宿主是否支持它们。
+- 正文缺失或仅含空白记为 `body_empty`。正文非空仅说明有内容，语义完整性和指令可执行性仍需另行检查。
+- 文件级软链接解析到真实文件后，其所在目录必须提供唯一的 `SKILL.md` 并指向该文件。缺少或指向其他清单记为 `source_manifest_invalid`。同目录 `SKILL.md -> guide.md` 可用，跨目录指向孤立的 `guide.md` 不可用。
+
+标准 skill 入口和 `skills/` 中的软链接会解析到真实文件去重。脚本不自动递归跟随任意业务目录链接。需要扫描的链接库应通过 `--library-root` 指定。路径按文件系统顺序解析，`link/..` 表示链接目标的父目录。新建入口的真实源目录和清单须在同一显式扫描根目录内。已有正确入口即使指向根目录外也保持 unchanged，但不会据此自动注册给尚无入口的其他平台。
 
 脚本只检查文件系统，不查询宿主已安装插件或会话 skill 列表。插件源码中的 skill 属于扫描候选，即使该插件另有已安装版本，也不会自动推断应跳过；用户可通过扫描范围和 `--exclude-dir` 避免不需要的源码注册。
 
@@ -39,13 +44,15 @@ python3 <skill-dir>/scripts/register_skills.py <project-root> --agent both
 | claude | `<project>/.claude/skills/<name>` |
 | both | 分别处理以上两种入口 |
 
-只创建项目内入口；若目标父目录通过软链接指向项目外，报告错误，不写入外部目录。不创建用户全局入口。入口源文件始终保留原处，不复制内容。
+创建与清理共用目录检查。默认只操作上述项目标准目录。如果两个宿主的标准路径解析到项目内同一名称为 `skills` 的目录，按共享入口处理，使用真实目录计算相对路径。只选一个宿主时，共享目录中的变化也会对另一宿主可见。
+
+断链、项目根、项目外路径、未确认归属的目录别名（例如 `.agents/skills -> ../docs`）及用户全局发现目录均报错并跳过。即使两个宿主共同指向全局目录，或项目包含用户主目录，也不写入全局发现目录。不复制入口源文件。
 
 ## 幂等与冲突
 
 | 情况 | 处理 |
 | --- | --- |
-| 有效来源唯一，目标入口不存在 | 自动创建相对软链接，并验证解析结果 |
+| 有效来源唯一，目标入口不存在 | 自动创建相对软链接，创建前后核对源目录、唯一可读清单的真实路径及内容摘要 `manifest_sha256` |
 | 入口已解析到已发现的同名源，包括直接存放的原始 skill 目录 | 优先判为 unchanged，即使还有同名候选或该源在扫描根目录外，也不重建、不改时间戳 |
 | 目标尚无入口且同名对应多个真实源 | conflict，不猜测来源，也不把另一 agent 的入口选择自动复制过来 |
 | 入口是其他文件、目录或指向其他来源的链接 | conflict，保留原内容 |
@@ -55,7 +62,7 @@ python3 <skill-dir>/scripts/register_skills.py <project-root> --agent both
 | 需要新建入口，但来源不在显式扫描根目录内 | skipped，提示显式指定库根目录 |
 | 创建目录或链接失败 | error，说明具体原因 |
 
-清理仅限所选 agent 发现目录的直接非隐藏软链接条目，不处理发现目录本身的断链，不递归删除目标或库内资源。清理前再次核对链接身份和失效状态；条目发生变化时保留并报告。根据输出中的 entry 和 old_target 可重建被移除的链接。
+清理仅限所选 agent 发现目录的直接非隐藏软链接条目，不处理发现目录本身的断链，不递归删除目标或库内资源。清理前再次核对目录归属、链接身份和失效状态，条目发生变化时保留并报告。输出中的 `entry` 是宿主入口，`real_entry` 是实际操作的链接路径，`old_target` 记录原链接目标。
 
 冲突不阻止其他无冲突候选注册。整体项目迁移且相对结构保持不变时，入口继续有效；只迁移源库时，旧断链会被移除，再为扫描到的唯一有效来源注册新入口。该过程不通过旧名字猜测源库的历史身份，不会覆盖仍有效的其他来源。
 

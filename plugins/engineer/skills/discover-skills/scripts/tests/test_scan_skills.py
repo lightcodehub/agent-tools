@@ -111,6 +111,60 @@ metadata:
         self.assertEqual([s["name"] for s in report["skills"]], ["good-tool"])
         self.assertEqual(report["diagnostics"][0]["code"], "frontmatter_invalid")
 
+    def test_duplicate_mapping_keys_cannot_override_metadata(self):
+        for index, repeated in enumerate(("name: dup-0", "description: Replaced",
+                                          "metadata: {owner: first, owner: last}")):
+            name = f"dup-{index}"
+            self.skill(name, frontmatter=f"name: {name}\ndescription: Initial\n{repeated}")
+        self.skill("merged", frontmatter="<<: {name: other, name: merged}\ndescription: Initial")
+        report = self.scan()
+        self.assertEqual(report["skills"], [])
+        self.assertEqual([d["code"] for d in report["diagnostics"]], ["frontmatter_invalid"] * 4)
+
+    def test_common_optional_fields_and_host_extensions_are_separate(self):
+        invalid = ("metadata: unstructured", "metadata: {version: 1}", "metadata: {1: value}",
+                   "compatibility: 3", "compatibility: '   '", "compatibility: " + "a" * 501,
+                   "license: [MIT]", "allowed-tools: {Read: true}")
+        for index, field in enumerate(invalid):
+            name = f"invalid-{index}"
+            self.skill(name, frontmatter=f"name: {name}\ndescription: Example\n{field}")
+        self.skill("valid", frontmatter="""name: valid
+description: A valid skill
+compatibility: Python 3
+license: MIT
+metadata: {version: '1'}
+allowed-tools: Read Write
+when_to_use: During a review
+argument-hint: '[target]'
+effort: high
+disable-model-invocation: true
+custom-host-extension: [value]""")
+        report = self.scan()
+        self.assertEqual([s["name"] for s in report["skills"]], ["valid"])
+        self.assertEqual(len(report["diagnostics"]), len(invalid))
+        self.assertFalse(report["scan_complete"])
+
+    def test_yaml_constructor_exceptions_are_redacted_per_manifest(self):
+        invalid = ("2026-02-29", "!!int _", "!!bool private-value", "!!timestamp bad-date", '"\\uD800"')
+        for index, value in enumerate(invalid):
+            name = f"invalid-{index}"
+            self.skill(name, frontmatter=f"name: {name}\ndescription: Example\nextension: {value}")
+        self.skill("valid")
+        report = self.scan()
+        self.assertNotIn("private-value", json.dumps(report))
+        self.assertEqual([s["name"] for s in report["skills"]], ["valid"])
+        self.assertEqual([d["code"] for d in report["diagnostics"]], ["frontmatter_invalid"] * len(invalid))
+
+    def test_file_alias_cannot_substitute_an_unrelated_manifest(self):
+        manifest = self.skill("src/tool")
+        guide = manifest.parent / "guide.md"
+        guide.write_text("---\nname: tool\ndescription: Unrelated\n---\nUsage\n", encoding="utf-8")
+        self.link("alias/tool/SKILL.md", guide)
+        report = self.scan()
+        self.assertFalse(report["scan_complete"])
+        self.assertEqual([s["skill_path"] for s in report["skills"]], [str(manifest)])
+        self.assertEqual(report["diagnostics"][0]["code"], "source_manifest_invalid")
+
     def test_broken_link_and_link_loop_are_diagnostics(self):
         self.link(".agents/skills/missing", self.root / "gone")
         self.link(".claude/skills/loop", self.root / ".claude/skills/loop")

@@ -33,9 +33,11 @@ flowchart TB
 
 验收允许写入时，`PASS`、`FAIL`、`INCOMPLETE` 均记录在 `tests/test-report.md`。仅要求验收时止于结论。任务已授权继续处理时，设计缺项由 architect 补齐并交用户重审，实现或测试缺陷由 developer 修复并自测，新版本再交新的独立 validator 复验。
 
+**提交前检查。** 设计时列明关键反例，开发时用持久断言验证并逐步自审。validator 默认检查本轮工作树，明确只提交暂存内容时核对暂存版本，避免漏交依赖或用未暂存的修复证明通过。也可按指定提交或 PR 评审。局部结论只覆盖声明范围，整份交付需核对全部差异和跨模块行为。详见 [validator 用法](plugins/inspector/skills/validator/README.md)。
+
 ## 安装
 
-在对应宿主中添加 GitHub 插件市场，按需安装插件。开发后需要独立验收时，同时安装 engineer 和 inspector。
+在对应宿主中添加 GitHub 插件市场，按需安装插件。完整的设计、开发和自动验收安装三个插件。inspector 的设计清单使用 designer 附带的脚本。仅安装 inspector 可审查差异，缺设计工具时按同一范围人工核实并说明限制。
 
 ### Codex
 
@@ -54,6 +56,32 @@ codex plugin add inspector@agent-tools
 /plugin install engineer@agent-tools
 /plugin install inspector@agent-tools
 ```
+
+## Python 工具环境
+
+安装后可直接调用 skill，无需克隆本仓库、激活虚拟环境或预先安装 Python 包。机器上需要有 `uv` 或 Python 3.9+（含 `venv` 和 `pip`）。缺少可用 Python 时，POSIX 启动器可让 `uv` 引导 Python 3.11。本地变更审查还需要 Git。
+
+- 章节读取和变更盘点只用标准库。第一次需要完整 Markdown 渲染或 YAML 解析时，随包启动器在用户目录中准备独立工具环境，优先使用 `uv`，失败时回退到 `venv + pip`。初次下载可能需要网络和宿主授权。
+- Codex 和 Claude Code 的四个 skill 在同一用户下共用 `~/.local/share/agent-tools/runtime/python/`。相同锁文件和兼容的 Python 版本复用环境。并发启动会等待首个初始化完成。启动器核对包版本和导入结果，缺包时重建，升级成功后才切换。不同版本可共存，不自动删除旧环境。
+- 安装只使用随 skill 分发的 `scripts/requirements.lock`。不读取业务项目的依赖清单，不改项目解释器、系统 Python 或插件安装目录。业务测试仍按项目自身的约定运行。
+- 如宿主不允许安装、写入缓存或联网，遵守其限制。只读模式使用已有工具，缺少依赖时说明未核实范围，不把降级检查当作完整验证。
+
+### 可选配置
+
+| 变量 | 使用场景 |
+| --- | --- |
+| `AGENT_TOOLS_RUNTIME_DIR` | 将共享缓存放在指定的绝对路径，建议位于业务项目和插件目录之外。 |
+| `AGENT_TOOLS_WHEELHOUSE` | 从指定绝对路径的本地 wheel 目录离线安装，须备齐对应平台、Python 版本及锁文件中的全部依赖。 |
+| `AGENT_TOOLS_PYTHON` | 直接使用指定解释器的绝对路径。由用户维护依赖，跳过自动安装和修复。 |
+
+如需预热或排查问题，将 `skill_dir` 设为任意一个已安装 skill 的绝对目录，使用以下命令。两个命令成功时都输出解释器路径和环境来源。
+
+```sh
+sh "$skill_dir/scripts/run" --ensure
+sh "$skill_dir/scripts/run" --no-install --ensure
+```
+
+第一条允许初始化，第二条只检查。没有 `sh` 的 Windows 环境可用 `py -3 -I -B "<skill目录>/scripts/run.py" --ensure`。直接运行原始 `.py` 工具不会触发自动安装。实际入口见各 skill 说明，仓库维护者另见[验证指南](scripts/README.md)。
 
 ## 使用
 

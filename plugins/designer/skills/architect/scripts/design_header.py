@@ -1,7 +1,8 @@
 """Compare the opening metadata block with its template and its parent document."""
 import re
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
+from table_headers import split_link
 from rendered_literals import rendered_text
 
 
@@ -87,7 +88,10 @@ def check_header(file, root, tokens, spec, parent_title):
             note(line, name + " 应为一个指向归属文档的 Markdown 链接")
             continue
         i = links[0]
-        uri = urlsplit(nodes[i].attrGet("href") or "")
+        uri = split_link(nodes[i].attrGet("href") or "")
+        if uri is None:
+            note(line, name + " 的链接地址无效")
+            continue
         text = []
         for n in nodes[i+1:]:
             if n.type == "link_close":
@@ -95,7 +99,10 @@ def check_header(file, root, tokens, spec, parent_title):
             if n.type in ("text", "text_special", "code_inline"):
                 text.append(n.content)
         path = unquote(uri.path)
-        if ("".join(text) != value or uri.scheme or uri.netloc or uri.query or uri.fragment or
-                not path or path.startswith("/") or (file.parent / path).resolve() != parent):
+        try:
+            valid = (path and not path.startswith("/") and (file.parent / path).resolve() == parent)
+        except (OSError, RuntimeError, ValueError):
+            valid = False
+        if "".join(text) != value or uri.scheme or uri.netloc or uri.query or uri.fragment or not valid:
             note(line, name + " 完整名称须以相对路径链接到归属文档首页")
     return findings

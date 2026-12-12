@@ -13,9 +13,11 @@ import json
 from pathlib import Path
 import re
 import sys
+from urllib.parse import unquote
 
 sys.dont_write_bytecode = True
 from binding_review import binding_items
+from table_headers import split_link
 
 
 # Restrictive language makes it valuable to check both directions of a condition.
@@ -29,7 +31,7 @@ def row_signals(row, repeated):
         flags.append("多个功能共用入口")
     # Contract rows retain their exact text and destinations. The reviewer
     # checks identity at the call site, including entries written in prose.
-    if any(term in row["section"] for term in ("依赖", "调用方", "契约归属")):
+    if "binding" in row or any(term in row["section"] for term in ("依赖", "调用方", "契约归属")):
         flags.append("核对使用方式与目标契约")
     return flags
 
@@ -37,7 +39,7 @@ def row_signals(row, repeated):
 def snapshot_contents(docroot, inventory):
     docs = inventory["documents"]
     snapshot = inventory.get("snapshot")
-    if not snapshot or snapshot.get("scope") not in ("all", "files"):
+    if not isinstance(snapshot, dict) or snapshot.get("version") != 2 or snapshot.get("scope") not in ("all", "files"):
         raise ValueError("unversioned or invalid inventory; regenerate with audit_design.py --view inventory")
     hashes = snapshot["sha256"]
     if not docs or not set(docs).issubset(hashes):
@@ -46,6 +48,19 @@ def snapshot_contents(docroot, inventory):
         current = {str(f.relative_to(docroot)) for f in docroot.rglob("*.md")}
         if current != set(docs):
             raise ValueError("design document set changed; regenerate the inventory")
+    # A symlink can change the destination while the old target still has the
+    # expected bytes. Re-resolve each link that contributed a target fingerprint.
+    for name, doc in docs.items():
+        for link in doc["locators"]:
+            if "target" not in link:
+                continue
+            source = docroot / name
+            url = split_link(link["href"])
+            if url is None or link["target"] not in hashes:
+                raise ValueError("missing link target fingerprint; regenerate the inventory")
+            path = source.parent / unquote(url.path) if url.path else source
+            if path.resolve() != (docroot / link["target"]).resolve():
+                raise ValueError("link target changed: " + link["href"] + "; regenerate the inventory")
 
     contents = {}
     for name, expected in hashes.items():
@@ -83,7 +98,10 @@ def worklist(docs, contents):
         # Every concrete section has a review unit, even with no extracted rows or trigger words.
         for h in heads:
             if h["level"] >= 2:
-                result.append(dict(file=filename, line=h["line"], kind="章节", section=h["title"], cues=[]))
+                cues = []
+                if doc["template"] == "design-index.md" and re.match(r"^5\.2(?:[.、]\s*|\s+)", h["title"]):
+                    cues.append("分别核实用例数据清理与排错产物范围、保留期限或结束条件、清理责任，追到实际约定")
+                result.append(dict(file=filename, line=h["line"], kind="章节", section=h["title"], cues=cues))
         positions = [h["line"] for h in heads]
         for n, original in enumerate(lines, 1):
             line = doc["prose_overrides"].get(str(n), original)
@@ -121,10 +139,15 @@ def reconcile(items, decisions):
         status = record["status"]
         if status not in ("符合", "偏差", "未核实", "不适用"):
             raise ValueError("unknown status: " + status)
-        if not record.get("basis", "").strip():
+        if not isinstance(record.get("basis"), str) or not record["basis"].strip():
             raise ValueError("missing basis for review decision")
-        if status in ("符合", "偏差") and not record.get("evidence"):
-            raise ValueError("verified decisions require evidence locations")
+        if status in ("符合", "偏差"):
+            locations = record.get("evidence")
+            if isinstance(locations, str):
+                locations = [locations]
+            if not isinstance(locations, list) or not locations or any(
+                    not isinstance(location, str) or not location.strip() for location in locations):
+                raise ValueError("verified decisions require nonblank evidence locations (string or string array)")
         for k in record["items"]:
             if k not in known or k in covered:
                 raise ValueError("unknown or repeated review item: " + k)
@@ -194,7 +217,7 @@ def main():
             for item in items:
                 if args.view == "all" or item["cues"]:
                     print(json.dumps(dict(id=key(item), **item), ensure_ascii=False))
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         ap.error(str(exc))
     return 0
 

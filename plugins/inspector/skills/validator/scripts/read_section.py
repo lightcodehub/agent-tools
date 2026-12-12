@@ -16,28 +16,40 @@ import unicodedata
 
 sys.dont_write_bytecode = True
 
+ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
+CODE = re.compile(r"(?<![\\`])(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.S)
+INLINE_LINK = re.compile(r"!?\[((?:\\.|[^\[\]\\])*)\]\((?:\\.|[^()\\]|\([^()]*\))*\)")
+
+
+def protect_code(text):
+    """Keep code intact while reading surrounding links and comments."""
+    spans = []
+
+    def hide(match):
+        spans.append(match)
+        return "\0" + str(len(spans) - 1) + "\0"
+
+    def restore(value, *, literal=False):
+        def expand(marker):
+            match = spans[int(marker[1])]
+            if literal:
+                return match[0]
+            code = match[2]
+            return code[1:-1] if code.startswith(" ") and code.endswith(" ") and code.strip() else code
+
+        return re.sub(r"\0(\d+)\0", expand, value)
+
+    return CODE.sub(hide, text.replace("\0", "\ufffd")), restore
+
 
 def plain_title(text):
-    text = re.sub(r"\s+#+\s*$", "", text.strip())
-
-    def clean(part):
-        part = re.sub(r"<!--.*?-->", "", part)
-        if "<!--" in part:
-            raise ValueError("multiline inline HTML comments are unsupported")
-        part = re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", part)
-        part = re.sub(r"<[^>]*>", "", part)
-        return html.unescape(part.replace("*", "").replace("~", ""))
-
-    parts, end = [], 0
-    for match in re.finditer(r"(`+)(.*?)\1", text):
-        parts.append(clean(text[end:match.start()]))
-        code = match.group(2)
-        if code.startswith(" ") and code.endswith(" ") and code.strip():
-            code = code[1:-1]
-        parts.append(code)
-        end = match.end()
-    parts.append(clean(text[end:]))
-    return "".join(parts).strip()
+    text, restore = protect_code(re.sub(r"(?:^|\s+)#+\s*$", "", text.strip()))
+    text = re.sub(r"(?<!\\)<!--.*?-->", "", text)
+    if re.search(r"(?<!\\)<!--", text):
+        raise ValueError("multiline inline HTML comments are unsupported")
+    text = INLINE_LINK.sub(r"\1", text)
+    text = re.sub(r"<[^>]*>", "", text)
+    return restore(html.unescape(text.replace("*", "").replace("~", ""))).strip()
 
 
 def sections(lines):
@@ -84,9 +96,9 @@ def sections(lines):
             raise ValueError("HTML blocks other than comments and heading anchors are unsupported")
         if previous_text and re.fullmatch(r" {0,3}(?:=+|-+)\s*", line):
             raise ValueError("Setext headings are unsupported; use an appropriate Markdown reader")
-        heading = re.match(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*$", line)
+        heading = ATX.match(line)
         if heading:
-            title = plain_title(heading.group(2))
+            title = plain_title(heading.group(2) or "")
             base = "".join(c for c in title.lower()
                            if unicodedata.category(c)[0] in "LNM" or c in "_ -")
             base = base.replace(" ", "-")
@@ -141,10 +153,10 @@ def main():
         index = sections(lines)
     except ValueError as error:
         parser.error(str(error))
-    if not args.anchor and not args.heading:
+    if args.anchor is None and args.heading is None:
         output = json.dumps({"file": relative, "sections": index}, ensure_ascii=False, indent=2)
     else:
-        anchor = args.anchor.lstrip("#") if args.anchor else None
+        anchor = args.anchor.lstrip("#") if args.anchor is not None else None
         matches = [x for x in index if (anchor is not None and
                    anchor in [x["anchor"]] + x["aliases"]) or
                    (args.heading is not None and x["heading"] == args.heading)]

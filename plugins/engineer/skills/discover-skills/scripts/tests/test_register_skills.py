@@ -12,7 +12,7 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-from register_skills import synchronize
+from register_skills import Scanner, register, synchronize
 
 
 class RegistrationTests(unittest.TestCase):
@@ -22,6 +22,9 @@ class RegistrationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="skill-register-test-")
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name).resolve()
+        env = mock.patch.dict(os.environ, HOME=str(self.base / "home"), CODEX_HOME="", CLAUDE_CONFIG_DIR="")
+        env.start()
+        self.addCleanup(env.stop)
         self.project = self.base / "project"
         self.project.mkdir()
 
@@ -123,6 +126,84 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(result["counts"], {"error": 1})
         self.assertEqual(list(outside.iterdir()), [])
 
+    def test_discovery_aliases_cannot_claim_project_or_business_directories(self):
+        self.skill()
+        docs = self.project / "docs"
+        docs.mkdir()
+        (docs / "guide.md").write_text("Keep this", encoding="utf-8")
+        (docs / "current.md").symlink_to("guide.md")
+        (self.project / "current").symlink_to("docs")
+        for host, target in ((".agents", docs), (".claude", self.project)):
+            (self.project / host).mkdir()
+            (self.project / host / "skills").symlink_to(target)
+        for preview in (True, False):
+            result = self.scan_and_register(dry_run=preview)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["counts"], {"error": 2})
+            self.assertIn(str(docs), result["actions"][0]["reason"])
+            self.assertEqual(os.readlink(docs / "current.md"), "guide.md")
+            self.assertEqual(os.readlink(self.project / "current"), "docs")
+            self.assertFalse(os.path.lexists(docs / "my-tool"))
+            self.assertFalse(os.path.lexists(self.project / "my-tool"))
+
+    def test_single_redirected_config_does_not_create_a_business_directory(self):
+        self.skill()
+        docs = self.project / "docs"
+        docs.mkdir()
+        (self.project / ".agents").symlink_to(docs)
+        result = self.scan_and_register()
+        self.assertEqual(result["counts"], {"error": 1, "created": 1})
+        self.assertFalse((docs / "skills").exists())
+        self.assertTrue((self.project / ".claude/skills/my-tool").is_symlink())
+
+    def test_shared_alias_to_home_inside_project_is_never_mutated(self):
+        self.skill()
+        home = self.project / "home"
+        global_dir = home / ".agents/skills"
+        global_dir.mkdir(parents=True)
+        (global_dir / "obsolete").symlink_to("gone")
+        for host in (".agents", ".claude"):
+            (self.project / host).symlink_to(global_dir.parent)
+        with mock.patch.dict(os.environ, HOME=str(home)):
+            result = self.scan_and_register()
+        self.assertEqual(result["counts"], {"error": 2})
+        self.assertIn(str(global_dir), result["actions"][0]["reason"])
+        self.assertEqual(os.readlink(global_dir / "obsolete"), "gone")
+        self.assertFalse(os.path.lexists(global_dir / "my-tool"))
+
+    def test_global_alias_compares_directory_identity_when_case_varies(self):
+        home = self.project / "home"
+        config = home / ".agents"
+        config.mkdir(parents=True)
+        alternative = home / ".AGENTS"
+        if not alternative.exists():
+            self.skipTest("Case-sensitive filesystem")
+        for host in (".agents", ".claude"):
+            (self.project / host).symlink_to(alternative)
+        self.skill()
+        with mock.patch.dict(os.environ, HOME=str(home)):
+            self.assertEqual(self.scan_and_register()["counts"], {"error": 2})
+            self.assertFalse((config / "skills").exists())
+            (config / "skills").mkdir()
+            stale = config / "skills/stale"
+            stale.symlink_to("gone")
+            self.assertEqual(self.scan_and_register()["counts"], {"error": 2})
+            self.assertEqual(os.readlink(stale), "gone")
+
+    def test_shared_skills_directory_alias_is_eligible_once(self):
+        source = self.skill()
+        shared = self.project / "shared/skills"
+        shared.mkdir(parents=True)
+        (shared / "stale").symlink_to("gone")
+        for host in (".agents", ".claude"):
+            (self.project / host).mkdir()
+            (self.project / host / "skills").symlink_to(shared)
+        result = self.scan_and_register()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["counts"], {"removed": 1, "created": 1, "unchanged": 1})
+        self.assertEqual((shared / "my-tool").resolve(), source)
+        self.assertEqual(self.scan_and_register()["counts"], {"unchanged": 2})
+
     def test_shared_parent_inside_project_uses_real_relative_base(self):
         source = self.skill()
         shared = self.project / "shared"
@@ -145,6 +226,86 @@ class RegistrationTests(unittest.TestCase):
         self.assertFalse((self.project / ".claude").exists())
         result = self.scan_and_register(("claude",), extra=(outside,))
         self.assertEqual(result["counts"], {"created": 1})
+
+    def test_library_root_resolves_link_before_parent_traversal(self):
+        source = self.skill("desired", name="desired", root=self.base / "library")
+        self.skill("unrelated", name="unrelated", root=self.base / "links")
+        (self.base / "links/pkg").symlink_to(source)
+        requested = self.base / "links/pkg/.."
+        result = synchronize(self.project, ["codex"], [requested])
+        self.assertTrue(result["ok"])
+        self.assertEqual(set(result["scanned_roots"]), {str(self.project), str(source.parent)})
+        entry = self.project / ".agents/skills/desired"
+        self.assertEqual(entry.resolve(strict=True), source)
+        self.assertFalse(os.path.lexists(entry.parent / "unrelated"))
+        self.assertEqual(self.scan_and_register(("codex",), extra=(requested,))["counts"], {"unchanged": 1})
+
+    def test_cleanup_does_not_change_the_selected_library_root(self):
+        library = self.base / "library"
+        source = self.skill("skills/my-tool", root=library)
+        alias = self.project / ".agents/skills/stale"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(library)
+        missing = self.base / "missing"
+        result = synchronize(self.project, ["codex"], [alias, missing])
+        self.assertFalse(result["ok"])
+        self.assertEqual([d["path"] for d in result["diagnostics"]], [str(missing)])
+        self.assertEqual(result["registration"]["counts"], {"removed": 1, "created": 1})
+        self.assertFalse(os.path.lexists(alias))
+        self.assertEqual((alias.parent / "my-tool").resolve(strict=True), source)
+
+    def test_manifest_replaced_in_place_after_scan_is_not_registered(self):
+        manifest = self.skill() / "SKILL.md"
+        scanner = Scanner()
+        scanner.scan_root(self.project)
+        manifest.write_text("No longer a valid skill", encoding="utf-8")
+        result = register(scanner.result(), self.project, ["codex"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["counts"], {"error": 1})
+        self.assertFalse((self.project / ".agents").exists())
+
+    def test_file_alias_requires_matching_manifest_in_real_source_directory(self):
+        source = self.skill()
+        manifest = source / "SKILL.md"
+        guide = manifest.rename(source / "guide.md")
+        alias = self.project / "other/my-tool/SKILL.md"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(guide)
+        for _ in range(2):
+            result = synchronize(self.project, ["codex"])
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["diagnostics"][0]["code"], "source_manifest_invalid")
+            self.assertEqual(result["registration"]["actions"], [])
+            self.assertFalse((self.project / ".agents").exists())
+        manifest.symlink_to(guide.name)
+        self.assertEqual(self.scan_and_register(("codex",))["counts"], {"created": 1})
+        entry = self.project / ".agents/skills/my-tool/SKILL.md"
+        self.assertEqual(entry.resolve(strict=True), guide)
+        self.assertEqual(self.scan_and_register(("codex",))["counts"], {"unchanged": 1})
+
+    def test_yaml_preflight_precedes_cleanup_and_bad_date_is_isolated(self):
+        self.skill()
+        broken = self.skill("broken", name="broken") / "SKILL.md"
+        broken.write_text("---\nname: broken\ndescription: Broken\nmetadata:\n  added: 2026-02-29\n---\nUsage\n")
+        stale = self.project / ".agents/skills/stale"
+        stale.parent.mkdir(parents=True)
+        stale.symlink_to("gone")
+        with mock.patch.object(Scanner, "scan_root", side_effect=RuntimeError("preflight interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "preflight interrupted"):
+                synchronize(self.project, ["codex"])
+        self.assertEqual(os.readlink(stale), "gone")
+        result = subprocess.run([sys.executable, "-B", str(SCRIPTS / "register_skills.py"),
+                                 str(self.project), "--agent", "codex"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, "")
+        self.assertNotIn("2026-02-29", result.stdout)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["ok"])
+        self.assertEqual([d["code"] for d in report["diagnostics"]], ["frontmatter_invalid"])
+        self.assertEqual(report["registration"]["counts"], {"removed": 1, "created": 1})
+        self.assertFalse(os.path.lexists(stale))
+        self.assertTrue((stale.parent / "my-tool").is_symlink())
+        self.assertFalse(os.path.lexists(stale.parent / "broken"))
 
     def test_existing_correct_external_entry_is_unchanged(self):
         source = self.skill("skills/my-tool", root=self.base / "external-library")
@@ -243,6 +404,23 @@ class RegistrationTests(unittest.TestCase):
                                  str(self.project), "--agent", "codex"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn("PyYAML", json.loads(result.stdout)["error"])
+        self.assertFalse((self.project / ".agents").exists())
+
+    def test_cli_preview_does_not_write_bytecode_even_without_B(self):
+        self.skill()
+        scripts = self.base / "scripts"
+        scripts.mkdir()
+        for filename in ("register_skills.py", "scan_skills.py"):
+            shutil.copyfile(SCRIPTS / filename, scripts / filename)
+        env = dict(os.environ, HOME=str(self.base / "home"))
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        result = subprocess.run([sys.executable, str(scripts / "register_skills.py"),
+                                 str(self.project), "--agent", "codex", "--dry-run"],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["registration"]["counts"], {"would_create": 1})
+        self.assertFalse((scripts / "__pycache__").exists())
         self.assertFalse((self.project / ".agents").exists())
 
     def test_orphan_broken_link_removed_without_replacement(self):

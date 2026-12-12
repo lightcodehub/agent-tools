@@ -6,6 +6,7 @@ discovery entries. JSON goes to stdout; incomplete scans return exit status 1.
 """
 
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,55 @@ EXCLUDED_DIRS = frozenset({
 })
 HOST_DIRS = {".agents": "codex", ".claude": "claude-code", ".codex": "legacy-codex"}
 MAX_MANIFEST_BYTES = 256 * 1024
+
+
+if yaml is not None:
+    class FrontmatterLoader(yaml.SafeLoader):
+        """Reject duplicate keys before PyYAML can silently overwrite a value."""
+
+        def flatten_mapping(self, node):
+            # Check each mapping, including inline merge sources, before
+            # SafeLoader expands inherited values into the receiving mapping.
+            keys = set()
+            for key_node, _ in node.value:
+                key = key_node.tag, key_node.value
+                if key in keys:
+                    raise yaml.constructor.ConstructorError(
+                        None, None, "Duplicate mapping key", key_node.start_mark)
+                keys.add(key)
+            super().flatten_mapping(node)
+
+        def construct_scalar(self, node):
+            value = super().construct_scalar(node)
+            # Invalid surrogate escapes must not break the final JSON write.
+            value.encode("utf-8")
+            return value
+
+
+def validate_optional_fields(meta):
+    """Check common fields independently of any host-specific extensions."""
+    for key in ("license", "compatibility", "allowed-tools"):
+        if key not in meta:
+            continue
+        value = meta[key]
+        if not isinstance(value, str) or not value.strip():
+            return f"{key} must be a nonempty string"
+        if key == "compatibility" and len(value) > 500:
+            return "compatibility exceeds 500 characters"
+    metadata = meta.get("metadata", {})
+    if not isinstance(metadata, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in metadata.items()):
+        return "metadata must map strings to strings"
+    return None
+
+
+def read_manifest(directory, expected):
+    """The directory to be linked must expose the same single manifest we read."""
+    entries = [p for p in directory.iterdir() if p.name.lower() == "skill.md"]
+    if len(entries) != 1 or entries[0].resolve(strict=True) != expected:
+        raise ValueError("Source must provide exactly one SKILL.md resolving to the scanned manifest")
+    with entries[0].open("rb") as stream:
+        return stream.read(MAX_MANIFEST_BYTES + 1)
 
 
 def host_for(path):
@@ -63,8 +113,7 @@ class Scanner:
             if not stat.S_ISREG(real.stat().st_mode):
                 self.problem("not_regular_file", path, "SKILL.md must be a regular file")
                 return
-            with real.open("rb") as stream:
-                raw = stream.read(MAX_MANIFEST_BYTES + 1)
+            raw = read_manifest(real.parent, real)
             if len(raw) > MAX_MANIFEST_BYTES:
                 self.problem("manifest_too_large", path, "Manifest exceeds the 256 KiB scan limit")
                 return
@@ -72,14 +121,19 @@ class Scanner:
         except (OSError, RuntimeError, UnicodeError) as error:
             self.problem("manifest_unreadable", path, str(error))
             return
+        except ValueError as error:
+            self.problem("source_manifest_invalid", path, str(error))
+            return
 
         match = re.match(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", text, re.S)
         if not match:
             self.problem("frontmatter_missing", path, "Expected a closed YAML frontmatter block")
             return
         try:
-            meta = yaml.safe_load(match.group(1))
-        except yaml.YAMLError as error:
+            meta = yaml.load(match.group(1), Loader=FrontmatterLoader)
+        except (yaml.YAMLError, ValueError, OverflowError, TypeError, LookupError, AttributeError, RecursionError) as error:
+            # Safe constructors can also raise native errors for bad dates,
+            # numbers, explicit scalar types and deeply nested collections.
             # Do not echo arbitrary YAML values (which can contain credentials).
             mark = getattr(error, "problem_mark", None)
             suffix = " at frontmatter line " + str(mark.line + 1) if mark else ""
@@ -95,6 +149,10 @@ class Scanner:
         if not isinstance(description, str) or not description.strip() or len(description) > 1024:
             self.problem("description_invalid", path, "Expected a nonempty description of at most 1024 characters")
             return
+        invalid = validate_optional_fields(meta)
+        if invalid:
+            self.problem("optional_field_invalid", path, invalid)
+            return
         if name != real.parent.name:
             self.problem("name_directory_mismatch", path, "Skill name differs from its source directory name")
             return
@@ -108,6 +166,7 @@ class Scanner:
             "when_to_use": when.strip() if isinstance(when, str) else None,
             "skill_path": str(real),
             "skill_dir": str(real.parent),
+            "manifest_sha256": sha256(raw).hexdigest(),
             "paths": [],
             "discovery_entries": [],
         }
@@ -151,14 +210,17 @@ class Scanner:
         except (OSError, RuntimeError) as error:
             self.problem("discovery_root_unreadable", directory, str(error))
 
-    def scan_root(self, requested):
+    def scan_root(self, requested, *, canonical=False):
         """Walk files in an explicit root, pruning caches and arbitrary links."""
-        spelling = Path(os.path.abspath(os.path.expanduser(str(requested))))
+        # abspath/normpath would collapse "link/.." before following the link.
+        spelling = Path(requested)
         try:
-            root = spelling.resolve(strict=True)
+            root = spelling.expanduser().resolve(strict=True)
+            if canonical and root != spelling:
+                raise ValueError("Scan root changed after preflight")
             if not root.is_dir():
                 raise NotADirectoryError(str(root))
-        except (OSError, RuntimeError) as error:
+        except (OSError, RuntimeError, ValueError) as error:
             self.problem("root_unreadable", spelling, str(error))
             return
         if str(root) not in self.roots:
@@ -219,6 +281,14 @@ class Scanner:
                     child = current / name
                     if child.is_symlink() and name.lower() != "skill.md":
                         self.skill_entry(child)
+
+    def refreshed(self):
+        """Rescan only the preflight roots, even if a supplied alias was removed."""
+        scanner = Scanner(self.excludes)
+        scanner.diagnostics.extend(d for d in self.diagnostics if d["code"] == "root_unreadable")
+        for root in self.roots:
+            scanner.scan_root(root, canonical=True)
+        return scanner
 
     def result(self):
         """Report completeness within the declared roots and exclusions."""
