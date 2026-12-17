@@ -39,7 +39,7 @@ flowchart TB
 
 **需求与修复。** 从原始需求逐项核对设计、实现、测试和独立验收。跨阶段任务可用[交付追踪](shared/references/delivery.md)保存临时进度。原授权内的问题由开发者修复、自测并重新交验，设计变更仍需用户审核。连续两次处理同一问题而无新进展时，保留证据，查清根因再恢复。
 
-**提交前检查。** 设计时列明关键反例，开发时用持久断言验证并逐步自审。validator 默认检查本轮工作树，明确只提交暂存内容时核对暂存版本，避免漏交依赖或用未暂存的修复证明通过。也可按指定提交或 PR 评审。局部结论只覆盖声明范围，整份交付需核对全部差异和跨模块行为。常规评审通过[协调器](plugins/inspector/skills/validator/references/coordinator.md)获取变更、记录证据、恢复中断并核对报告。详见 [validator 用法](plugins/inspector/skills/validator/README.md)。
+**提交前检查。** 设计时列明关键反例，开发时用持久断言验证，独立小改可合并自审并逐项留证。validator 默认检查本轮工作树，明确只提交暂存内容时核对暂存版本，避免漏交依赖或用未暂存的修复证明通过。也可按指定提交或 PR 评审。局部结论只覆盖声明范围，整份交付需核对全部差异和跨模块行为。常规评审通过[协调器](plugins/inspector/skills/validator/references/coordinator.md)获取变更、记录证据、恢复中断并核对报告。详见 [validator 用法](plugins/inspector/skills/validator/README.md)。
 
 ## 开发与验收工具
 
@@ -134,6 +134,8 @@ sh "$skill_dir/scripts/run" --prune
 | [engineer](plugins/engineer/README.md) | `/engineer:developer` | 按设计实现或修复代码，编写测试、自测并交验。 |
 | [engineer](plugins/engineer/README.md) | `/engineer:discover-skills` | 将项目已有的 skill 注册到指定宿主。 |
 | [inspector](plugins/inspector/README.md) | `/inspector:validator` | 审查已有实现，执行独立技术验收或按要求复核。 |
+
+在支持 [`effort` 字段](https://code.claude.com/docs/en/skills#frontmatter-reference)的 Claude Code 模型上，architect 和 validator 请求 `high`，developer 请求 `medium`，discover-skills 沿用当前设置。`CLAUDE_CODE_EFFORT_LEVEL` 环境变量优先。Codex 的推理强度由会话或代理配置决定，调用这些 skill 不会自动切换。
 
 ## 按需调用
 

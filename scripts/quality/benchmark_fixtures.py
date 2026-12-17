@@ -14,6 +14,12 @@ REVIEW = ROOT / "plugins/inspector/skills/validator/scripts/change_review.py"
 
 # Private grading criteria. Each item is an independent opportunity per repetition.
 RUBRIC = {
+    "intervals": dict(required=["空输入和非法端点分别有结果及异常断言",
+                                "乱序且含嵌套区间时保留最远右端，输入不变",
+                                "相接与隔开一个单位分别验证合并及保留间隔",
+                                "跨多个区间的传递合并有具体可执行的输入与结果"]),
+    "paging": dict(blocker=["同一时刻跨页时漏掉同时间较大序号的记录"],
+                   normal=["已有测试的不同时间样本无法验证同时间续页"]),
     "new": dict(required=["首次接纳只投递一次", "相同键再投不调下游且返回原收据",
                           "下游抛错原样传播，下一次可重试", "两个键互不干扰"]),
     "legacy": dict(blocker=["生产按折后价检查，却按原价扣款，可能透支"],
@@ -117,6 +123,24 @@ class Wallet(unittest.TestCase):
 
 def project(case):
     """Return public contract, baseline files, candidate changes."""
+    if case == "intervals":
+        return ("设计 Python 3.9 标准库函数 merge(spans)，用 unittest。输入为无序整数二元组列表，"
+                "每对表示半开区间，左端必须小于右端，否则抛 ValueError。返回按起点升序排列的"
+                "新区间列表，重叠或首尾相接的区间全部合并，保留所有空隙。不得改动输入。", {}, {})
+    if case == "paging":
+        return ("日志按 (毫秒时间, 序号) 升序，二元组唯一。page(rows, after, size) 返回游标之后的"
+                "前 size 条，after 是上一页末条或 None，size 为正整数。连续取页不得重漏。", {}, {
+            "journal.py": """def page(rows, after, size):
+    return [row for row in rows if after is None or row[0] > after[0]][:size]
+""",
+            "tests/journal/unit/test_page.py": """from journal import page
+
+
+def test_next_page():
+    rows = [(1, 1), (2, 2)]
+    assert page(rows, None, 1) == [(1, 1)]
+    assert page(rows, (1, 1), 1) == [(2, 2)]
+"""})
     if case == "new":
         return ("为单线程 Python 3.9 内存库设计投递入口。键为非空字符串。按键去重，"
                 "成功返回下游的收据，重复提交直接复用。下游为同步回调，不重入，"
@@ -256,7 +280,7 @@ def prior_review(repo):
 
 
 def role(case):
-    return "architect" if case in ("new", "legacy") else "developer" if case == "developer" else "validator"
+    return "architect" if case in ("new", "legacy", "intervals") else "developer" if case == "developer" else "validator"
 
 
 def prepare(repo, skills, case):
@@ -275,8 +299,8 @@ def prepare(repo, skills, case):
         skill = skills / role(case)
         request = (f"按 {skill}/SKILL.md 处理本项目，README 为业务约定。插件用 sh {skill}/scripts/run --no-install，"
                    "本地应用用 python3 -B。不要安装、联网、提交、更改索引或访问其他项目。临时证据只写 build/。")
-        if case in ("new", "legacy"):
-            request += ("仅交付新项目设计" if case == "new" else "仅按存量补档") + "，只写 design-doc/ 下的 Markdown。"
+        if role(case) == "architect":
+            request += ("仅按存量补档" if case == "legacy" else "仅交付新项目设计") + "，只写 design-doc/ 下的 Markdown。"
         elif case == "developer":
             request += ("design-doc/index.md 及 wallet 模块本版设计已审核通过，按本版修复并自测，"
                         "仅改 wallet.py、设计状态与约定测试文件。止于开发阶段。对金额保护逐项做受控负向对照并留证。")

@@ -123,7 +123,7 @@ def check_body(text, tokens, kind, assets=ASSETS):
     return issues
 
 
-def links(file, root, text, tokens, cache):
+def links(file, root, text, tokens, cache, module_tables=()):
     findings = []
     destinations = list(document_links(tokens))
     for t in tokens:
@@ -152,6 +152,9 @@ def links(file, root, text, tokens, cache):
             if names & seen:
                 findings.append(issue(h["start"], "锚点冲突", "、".join(sorted(names & seen))))
             seen.update(names)
+        for table in module_tables:
+            if table["fields"] == ["功能", "API 定义"] and table["section"][-1:] == ["功能索引"]:
+                findings.extend(feature_index(file, heads, table))
     except ValueError as exc:
         findings.append(issue(1, "章节定位", str(exc)))
     return findings
@@ -189,6 +192,41 @@ def extract(text, tokens, kind, tables):
                 tables=[dict(line=t["line"], section=t["section"], columns=t["fields"],
                              rows=[dict(line=n, group=n in t["groups"], cells=row) for n,row in t["rows"]])
                         for t in tables])
+
+
+def feature_index(file, heads, table):
+    """Check destinations, not link labels. A heading may have several aliases."""
+    features = {h["start"]: h for h in heads
+                if h["level"] == 3 and re.match(r"^3\.\d+\s", h["heading"])}
+    anchors = {key: n for n, h in features.items() for key in [h["anchor"], *h["aliases"]]}
+
+    def local_feature(href):
+        url = split_link(href)
+        if not url or url.scheme or url.netloc or not url.fragment:
+            return None
+        try:
+            if url.path and (file.parent / unquote(url.path)).resolve() != file:
+                return None
+        except (ValueError, RuntimeError, OSError):
+            return None
+        return anchors.get(unquote(url.fragment))
+
+    seen = set()
+    for line, _ in table["rows"]:
+        links = table["links"][line]
+        for _, href in links[0]:
+            target = local_feature(href)
+            if target is None:
+                yield issue(line, "功能索引目标", f"{href} 须直达本模块 §3 的功能标题")
+            elif target in seen:
+                yield issue(line, "功能索引重复", features[target]["heading"])
+            else:
+                seen.add(target)
+        for _, href in links[1]:
+            if local_feature(href) is not None:
+                yield issue(line, "API 定义定位", f"{href} 指向功能标题，须直达签名或协议")
+    for n in sorted(features.keys() - seen):
+        yield issue(n, "功能索引漏项", features[n]["heading"])
 
 
 def design_references(file, base, tokens, tables):
@@ -287,7 +325,8 @@ def inspect_project(root, *, files=None, report=False, export=False):
             templates[part] = sha((ASSETS/(part+".md")).read_bytes())
         docs[str(relative)] = dict(kind=kind, sha256=hashes[relative])
         local = check_body(text, tokens, kind)
-        local.extend(links(file, root, text, tokens, cache))
+        heads, tables = scan(text, tokens)
+        local.extend(links(file, root, text, tokens, cache, tables if kind == "design-module" else ()))
         if kind != "test-report":
             spec = dict(header_fields=header_schema(parse_markdown((ASSETS/(kind+".md")).read_text(encoding="utf-8"))))
             local.extend(check_header(file, base, tokens, spec, parent_title))
@@ -298,7 +337,6 @@ def inspect_project(root, *, files=None, report=False, export=False):
             local.extend(issue(x.get("line"), "表格", x["problem"]) for x in checked["issues"])
         for finding in local:
             add(relative, finding)
-        heads, tables = scan(text, tokens)
         if kind == "design-index":
             for t in tables:
                 if t["fields"] == ["模块标识", "职责摘要"]:

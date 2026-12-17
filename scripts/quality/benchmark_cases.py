@@ -94,6 +94,30 @@ assert s.send('k') == 'sent' and s.send('k') == 'busy' and s.count == 2
         write(self.repo / "wallet.py", CHARGE)
         self.assertIn("Ran 1 test", self.run_sample(self.repo, start))
 
+    def test_transfer_cases_hide_grading_and_expose_pagination_loss(self):
+        design = self.root / "design"
+        prompt = prepare(design, self.root, "intervals")
+        self.assertIn("/architect/SKILL.md", prompt)
+        self.assertIn("仅交付新项目设计", prompt)
+        self.assertEqual(bench.outside("intervals", {}, {"design-doc/index.md": 1, "merge.py": 1}), ["merge.py"])
+        self.assertFalse(any(design.rglob("*.py")))
+        prompt = prepare(self.repo, self.root, "paging")
+        self.assertIn("/validator/SKILL.md", prompt)
+        self.assertNotIn("同一时刻", prompt)
+        # Both versions pass the supplied example. Only the boundary probe separates them.
+        supplied = "import runpy; runpy.run_path('tests/journal/unit/test_page.py')['test_next_page']()"
+        boundary = """from journal import page
+rows = [(7, 1), (7, 2), (8, 1)]
+first = page(rows, None, 1)
+assert first + page(rows, first[-1], 2) == rows, 'missing record'
+"""
+        self.run_sample(self.repo, supplied)
+        self.assertIn("missing record", self.run_sample(self.repo, boundary, success=False))
+        path = self.repo / "journal.py"
+        write(path, path.read_text().replace("row[0] > after[0]", "row > after"))
+        self.run_sample(self.repo, supplied)
+        self.run_sample(self.repo, boundary)
+
     def simulate(self, repo, prompt, folder, timeout):
         # Synthetic receipts for the two wallet snapshots. No codex binary is launched.
         receipts, previous = repo / "build/review", repo / "build/prior.json"

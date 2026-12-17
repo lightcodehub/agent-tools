@@ -73,6 +73,34 @@ class Gate(unittest.TestCase):
         self.cli("--file", "../docs.md", code=2)
         self.cli("--extract", "--file", "design-doc/index.md", code=2)
 
+    def test_feature_index_resolves_headings_not_link_text(self):
+        body = self.module.read_text()
+        start = body.index('<a id="create">')
+        end = body.index("## 7.")
+        second = body[start:end].replace("3.1 创建订单", "3.2 修改订单").replace("create", "change")
+        navigation = """### 功能索引
+
+| 功能 | API 定义 |
+| --- | --- |
+| [修改](./index.md#change) | [修改入口](#change-api) |
+| [创建](#create) | [创建入口](#create-api) |
+
+"""
+        multi = body[:start] + navigation + body[start:end] + second + body[end:]
+        for role in ROLES:
+            with self.subTest(role=role):
+                self.module.write_text(multi)
+                self.cli(role=role)
+                # The generated slug and the explicit anchor name the same heading.
+                self.module.write_text(multi.replace("./index.md#change)", "#31-创建订单)"))
+                result = self.cli("--extract", role=role, code=1)
+                self.assertEqual({i["rule"] for i in result["issues"]}, {"功能索引重复", "功能索引漏项"})
+                self.module.write_text(multi.replace("[创建](#create)", "[创建](#create-api)", 1)
+                                       .replace("[修改入口](#change-api)", "[修改入口](#change)"))
+                result = self.cli("--file", "design-doc/订单/index.md", role=role, code=1)
+                self.assertEqual({i["rule"] for i in result["issues"]},
+                                 {"功能索引目标", "功能索引漏项", "API 定义定位"})
+
     def test_full_report_and_structured_round_trip(self):
         for integration in (False, True):
             self.write(integration)

@@ -7,9 +7,9 @@
 | [developer](skills/developer/README.md) | `/engineer:developer 按 design-doc/index.md 实现并交验` |
 | [discover-skills](skills/discover-skills/SKILL.md) | `/engineer:discover-skills /path/to/project both`，最后一个参数可选 `codex`、`claude` 或 `both`。 |
 
-developer 先选关键断言，再逐步实现、自测并自审变更。提交前核对拟提交内容与受测版本，按交验范围提供同版[自测回执](skills/developer/references/self-test.md)。不自动提交。
+developer 在 Claude Code 中通过 [`effort`](https://code.claude.com/docs/en/skills#frontmatter-reference) 请求 `medium`，实际强度取决于模型支持和环境变量。Codex 沿用执行该任务的会话或代理设置。discover-skills 不指定强度。
 
-开发过程中按[阶段自审](skills/developer/references/self-test.md#阶段自审)核实接入点和断言，保留修前与修后结果。
+developer 按依赖和风险安排实现、自测与[阶段自审](skills/developer/references/self-test.md#阶段自审)，核实接入点和关键断言。独立小改可合并检查，保留各步及修前与修后结果。提交前核对拟提交内容与受测版本，按交验范围提供同版[自测回执](skills/developer/references/self-test.md)。不自动提交。
 
 多承诺、跨角色或断点恢复可按[交付追踪](skills/developer/references/delivery.md)记录尚缺的原始要求和证据。简单修改按需核对，保留审核和授权边界。
 

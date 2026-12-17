@@ -84,8 +84,11 @@ class Distribution(unittest.TestCase):
                                         and 0 < len(info["description"].strip()) <= 1024)
                         if info["name"] == "discover-skills":
                             self.assertIs(info["disable-model-invocation"], True)
+                            self.assertNotIn("effort", info)
                         else:
-                            for key in ("effort", "when_to_use", "argument-hint"):
+                            expected_effort = {"architect": "high", "developer": "medium", "validator": "high"}
+                            self.assertEqual(info["effort"], expected_effort[info["name"]])
+                            for key in ("when_to_use", "argument-hint"):
                                 self.assertTrue(info[key])
                         scripts = file.parent / "scripts"
                         launcher = ["sh", str(scripts / "run"), "--no-install"]
