@@ -88,6 +88,8 @@ class Distribution(unittest.TestCase):
                         else:
                             expected_effort = {"architect": "high", "developer": "medium", "validator": "high"}
                             self.assertEqual(info["effort"], expected_effort[info["name"]])
+                            self.assertIn("Agent", info["allowed-tools"].split())
+                            self.assertTrue((file.parent / "references/delivery.md").is_file())
                             for key in ("when_to_use", "argument-hint"):
                                 self.assertTrue(info[key])
                         scripts = file.parent / "scripts"

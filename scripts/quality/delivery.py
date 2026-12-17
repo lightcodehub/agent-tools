@@ -153,6 +153,28 @@ class Delivery(unittest.TestCase):
         self.save(MODULE, DESIGN + "\n失败后禁止写入\n")
         self.assertEqual(self.cli("design", f"1={MODULE}:17", f"2={MODULE}:18")["next"], "authorize")
 
+    def test_advance_instruction_and_return_across_sessions(self):
+        # Each CLI call starts fresh. Pre-authorization alone cannot start implementation.
+        self.cli("init", "request.txt")
+        self.cli("design", f"1={MODULE}:17", f"2={MODULE}:18")
+        instruction = "审核后仅实施本模块，保留禁止写入约束"
+        self.assertEqual(self.cli("authorize", "--develop", instruction)["missing"], ["approved"])
+        self.cli("candidate", *INPUTS, reject=True)
+        self.assertEqual(self.cli("authorize", "--approved", "本版通过")["next"], "candidate")
+        self.receipts(self.cli("candidate", *INPUTS)["candidate_sha256"])
+        self.assertEqual(self.cli("self-test", *ROWS)["next"], "accept")
+        self.assertEqual(self.cli("issue", "test", "断言遗漏", "failure:1",
+                                  "--session", "first")["next"], "fix-test")
+        self.save("test.py", "assert stopped\nassert not written and not retried\n")
+        version = self.cli("candidate", *INPUTS)["candidate_sha256"]
+        self.receipts(version, "second")
+        self.cli("self-test", *ROWS)
+        self.assertEqual(self.cli("accept", "--session", "second", *REVIEW)["next"], "complete")
+        state = json.loads(self.ledger.read_text())
+        self.assertEqual(state["authorize"]["develop"], instruction)
+        self.assertEqual(state["items"]["2"], "禁止后续写入")
+        self.assertEqual(state["sessions"], ["first", "second"])
+
     def test_repair_pause_resume_and_fresh_recheck(self):
         self.complete()
         problem = ("issue", "code", "未停止", "failure:1")

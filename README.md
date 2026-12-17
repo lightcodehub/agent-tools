@@ -4,34 +4,34 @@
 
 ## 工作流
 
-从需求开始时，依次经过设计审核、开发自测和独立验收。已有经用户审核通过的设计，可直接从开发阶段开始；已有待验版本，可直接从验收阶段开始。
+从需求开始时，在同一段对话里完成审核和交付。三个插件均可用且宿主支持独立子代理时，可以这样开始：
+
+```text
+/designer:architect 为订单查询增加按店铺过滤。先给我设计，审核通过后直接开发、自测并独立验收。
+```
+
+看过成稿后回复“通过”即可继续。若之前没约定开发，回复“按这版开发”也可以。已有审核通过的设计可直接调用 developer，已有待验版本可直接调用 validator。
 
 ```mermaid
 flowchart TB
-    subgraph design["设计审核 · architect"]
-        draft["编制设计与测试用例"] --> review["用户审阅本版设计"]
-    end
-    subgraph develop["开发自测 · developer"]
-        scope["确认范围与依赖"]
-        scope -->|默认| serial["主代理串行实现与自测"]
-        scope -->|大型独立任务| parallel["主代理与子代理并行实现与自测"]
-        serial --> verify["按交付版本运行回归与集成验证"]
-        parallel -->|汇总同版回执| verify
-    end
-    subgraph accept["独立验收 · validator"]
-        audit["独立审查与验证"] --> result["交付验收结论与发现"]
-    end
-    review -->|审核通过且用户授权开发| scope
-    verify -->|正式交验| audit
+    design["原对话 · architect 编制设计"] --> review{"用户审核本版"}
+    review -->|修改设计| design
+    review -->|通过且已授权实施| dev["独立 developer 实施与自测"]
+    dev -->|交回同版结果| check{"原对话核对候选和授权"}
+    check -->|仅开发或自测| self["交付自测结果"]
+    check -->|正式交验| audit["全新 validator 独立验收"]
+    audit -->|授权内实现或测试缺陷| dev
+    audit -->|设计缺口| design
+    audit -->|返回结论和证据| result["原对话汇总交付"]
 ```
+
+**原对话协调。** 设计通过后，原对话先把需求原文、最新决定、限制和已审版本交给独立 developer。自测完成后再从原对话启动独立 validator。两者分别读必要材料，不继承上个角色的聊天历史。实现或测试退回时优先找原 developer 修复，再换全新 validator 复验。设计内容变化须重新审核，原范围开发授权可沿用。详见[跨角色交接](shared/references/delivery.md#跨角色交接)。
 
 **设计迭代。** 按实际风险说明跨入口约束、状态生效时点、失败后影响和可重试条件。已有用例保留 ID，允许空号。可从[设计影响查询](plugins/designer/skills/architect/references/design-audit.md#迭代影响与编号)定位待修改及仅需回归的功能、接口、用例、实施步骤和验收条件。[六个示例](plugins/designer/skills/architect/references/conditional-design.md#按场景取例)按需取用。
 
-**设计审核。** 成稿交付时，用户可以要求修改、只接收设计，或回复“按这版开发”。若已提前约定审核通过后开工，本版通过即可按原范围实施。
+**开发自测。** 只有至少两项大型工作能独立实施和自测、写入范围互不冲突，且扣除协调与验收开销后仍能明显提前交付，才启用并行。开发负责人先读共用依赖再派工，分包子代理可继承开发上下文，各自读本包详设并自测。负责人核对同版回执并统一交回。用户明确只需自测时，交付自测结果即结束。
 
-**开发自测。** 只有至少两项大型工作能独立实施和自测、写入范围互不冲突，且扣除协调与验收开销后仍能明显提前交付，才启用并行。主代理先读共用依赖再派工，子代理继承开发上下文，各自读本包详设并自测。主代理复用同版有效回执，统一交验。用户明确只需自测时，交付自测结果即结束。
-
-**独立验收。** developer 交验时启动新的独立 validator。直接调用 validator 时，干净会话可就地验收；参与过开发、继承了开发上下文或无法确认独立性时，由新的独立子代理验收。用户明确只要复核时，就地交付发现，保留原报告和验收状态。
+**独立验收。** 直接调用 developer 时由它负责开发并启动独立 validator。直接调用 validator 时，干净会话可就地验收；参与过开发、继承了开发上下文或无法确认独立性时，由新的独立子代理验收。用户明确只要复核时，就地交付发现，保留原报告和验收状态。
 
 验收允许写入时，`PASS`、`FAIL`、`INCOMPLETE` 均记录在 `tests/test-report.md`。仅要求验收时止于结论。任务已授权继续处理时，设计缺项由 architect 补齐并交用户重审，实现或测试缺陷由 developer 修复并自测，新版本再交新的独立 validator 复验。
 
@@ -135,7 +135,7 @@ sh "$skill_dir/scripts/run" --prune
 | [engineer](plugins/engineer/README.md) | `/engineer:discover-skills` | 将项目已有的 skill 注册到指定宿主。 |
 | [inspector](plugins/inspector/README.md) | `/inspector:validator` | 审查已有实现，执行独立技术验收或按要求复核。 |
 
-在支持 [`effort` 字段](https://code.claude.com/docs/en/skills#frontmatter-reference)的 Claude Code 模型上，architect 和 validator 请求 `high`，developer 请求 `medium`，discover-skills 沿用当前设置。`CLAUDE_CODE_EFFORT_LEVEL` 环境变量优先。Codex 的推理强度由会话或代理配置决定，调用这些 skill 不会自动切换。
+在支持 [`effort` 字段](https://code.claude.com/docs/en/skills#frontmatter-reference)的 Claude Code 模型上，architect 和 validator 请求 `high`，developer 请求 `medium`，discover-skills 沿用当前设置。`CLAUDE_CODE_EFFORT_LEVEL` 环境变量优先。Codex 主会话沿用当前设置。跨角色派生支持指定强度且用户没有另行指定时，开发请求 `medium`，独立验收请求 `high`，无需安装自定义角色。实际强度以宿主记录为准。
 
 ## 按需调用
 

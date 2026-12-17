@@ -7,7 +7,7 @@
 | [developer](skills/developer/README.md) | `/engineer:developer 按 design-doc/index.md 实现并交验` |
 | [discover-skills](skills/discover-skills/SKILL.md) | `/engineer:discover-skills /path/to/project both`，最后一个参数可选 `codex`、`claude` 或 `both`。 |
 
-developer 在 Claude Code 中通过 [`effort`](https://code.claude.com/docs/en/skills#frontmatter-reference) 请求 `medium`，实际强度取决于模型支持和环境变量。Codex 沿用执行该任务的会话或代理设置。discover-skills 不指定强度。
+developer 在 Claude Code 中通过 [`effort`](https://code.claude.com/docs/en/skills#frontmatter-reference) 请求 `medium`，实际强度取决于模型支持和环境变量。Codex 主会话沿用当前设置。由 architect 派生的开发会话默认请求 `medium`，新建的独立验收会话默认请求 `high`，以用户指定和宿主支持为准。discover-skills 不指定强度。
 
 developer 按依赖和风险安排实现、自测与[阶段自审](skills/developer/references/self-test.md#阶段自审)，核实接入点和关键断言。独立小改可合并检查，保留各步及修前与修后结果。提交前核对拟提交内容与受测版本，按交验范围提供同版[自测回执](skills/developer/references/self-test.md)。不自动提交。
 

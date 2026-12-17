@@ -12,6 +12,8 @@ allowed-tools: Read Write Edit MultiEdit Glob Grep LS Bash Agent
 
 实现获准设计，编写持久测试并自测。编码或派工须**用户审核通过本版设计并明确要求实施当前范围**。“按这版开发”同时满足两项，已有“审核通过后开发”授权可沿用。只补问缺项。纯讨论、审查或设计不实施。
 
+由 architect 委派实施时，先按[跨角色交接](references/delivery.md#跨角色交接)核对原话、当前约束和已审版本。缺材料或设计问题回报原对话，不从代码推定授权。直接调用时由当前会话负责开发和交验。
+
 ## 实施前提
 
 原请求或 `scope` 优先。未限定时模块文档对应本模块，总文档覆盖全部模块。逐项核对原始要求、最新确认、禁止事项和 §10。易漏、交接、退回或恢复时用[交付追踪](references/delivery.md)，简单或禁止落盘时在上下文核对。
@@ -43,8 +45,9 @@ allowed-tools: Read Write Edit MultiEdit Glob Grep LS Bash Agent
 按[交付前复核](references/self-test.md#交付前复核)和[交验范围](references/self-test.md#交验范围与版本)核准最终候选，完成完整回归、适用的真实集成和交接预检。复用同版证据，局部通过不外推提交或 PR。
 
 - 仅要求开发或自测时交付证据并注明“未执行独立验收”。
-- 常规实施继续[正式交验](references/acceptance.md#正式交验)。每次新建不继承开发对话的 /inspector:validator，支持时设 `fork_turns="none"`。等待并核对范围、快照与结论。无法隔离注明“未执行独立验收”，无有效结论注明“独立验收未完成”，不降级为就地复核。
-- 授权内实现或测试缺陷按[修复与复验](references/acceptance.md#修复与复验)自动修复、自审和重测。正式退回须新快照、新 run-id 和全新隔离 validator 复验。同一问题连续两轮无进展停止重复，查明根因或解除阻塞并取得新证据后恢复。
+- 由原对话统一交验时，完成自测后停止写入，交回同版候选与证据，不重复派验。接到退修时核实版本再修复。
+- 直接开发且需要[正式交验](references/acceptance.md#正式交验)时，新建不继承开发历史的 /inspector:validator，支持时设 `fork_turns="none"`。Codex 未指定验收强度且工具支持时传 `reasoning_effort="high"`。等待并核对范围、快照与结论。无法隔离注明“未执行独立验收”，无有效结论注明“独立验收未完成”，不降级为就地复核。
+- 授权内实现或测试缺陷按[修复与复验](references/acceptance.md#修复与复验)自动修复、自审和重测。正式退回须新快照、新 run-id，由原交验方另起隔离 validator 复验。同一问题连续两轮无进展停止重复，查明根因或解除阻塞并取得新证据后恢复。
 
 仅独立 validator 维护 `tests/test-report.md` 并判定 §10 和模块验收完成。自测不宣称技术 PASS，技术验收不代替产品验收或发布决定。不自动提交、推送、建 PR 或发布。
 

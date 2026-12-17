@@ -5,7 +5,7 @@ when_to_use: |
   用户要求验收新功能、提交前检查、审查变更、核实交付结果、复验修复或生成验收报告。只要求评审或复核时，保留原报告与验收状态。
 argument-hint: <设计文档或待验证范围，可选指定版本、比较基线及限制>
 effort: high
-allowed-tools: Read Write Edit Glob Grep LS Bash
+allowed-tools: Read Write Edit Glob Grep LS Bash Agent
 ---
 
 # /inspector:validator
@@ -15,7 +15,7 @@ allowed-tools: Read Write Edit Glob Grep LS Bash
 ## 验收入口
 
 - 只要求代码或 PR 评审、就地复核时直接查，不派生代理，不改报告和设计状态。交付注明“未执行独立验收”。单说验证、再检查一次不等于仅复核。
-- 正式验收由未参与实现且未继承开发历史的会话执行。无法确认时新建干净 validator，支持时用 `fork_turns="none"`，仅交原始要求、范围、基线和快照、约束、已知故障和证据位置，复验附上轮结果与指纹。父会话等待并转达。不能隔离写“未执行独立验收”，未获有效结果写“独立验收未完成”。不降级或代写报告。
+- 正式验收由未参与实现且未继承开发历史的会话执行。已按[跨角色交接](references/delivery.md#跨角色交接)隔离的 validator 直接验收并返回结果，退修由原对话协调。无法确认独立性时新建干净 validator，支持时用 `fork_turns="none"`。Codex 未指定验收强度且工具支持时传 `reasoning_effort="high"`。仅交原始要求、范围、基线和快照、约束、已知故障和证据位置，复验附上轮结果与指纹。父会话等待并转达。不能隔离写“未执行独立验收”，未获有效结果写“独立验收未完成”。不降级或代写报告。
 
 ## 核验流程
 

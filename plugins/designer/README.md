@@ -6,7 +6,7 @@
 /designer:architect 为订单导出功能编制设计文档
 ```
 
-[architect 用法](skills/architect/README.md)
+可预先约定“审核通过后开发并验收”。通过后由原对话协调独立开发和独立验收，无需手动切换插件。仅设计时止于送审。详见 [architect 用法](skills/architect/README.md)。
 
 设计阶段会从关键行为推导反例。例如，订单导出在排队期间可能失去访问权限，设计需说明何时检查权限、拒绝后能否生成文件，以及如何验证这些行为。
 

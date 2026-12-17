@@ -5,7 +5,7 @@ when_to_use: |
   用户需要把现有行为补成设计文档，或在实现前明确测试场景、输入与预期结果。
 argument-hint: <需求描述，可选指定模块或目录>
 effort: high
-allowed-tools: Read Write Edit MultiEdit Glob Grep LS Bash
+allowed-tools: Read Write Edit MultiEdit Glob Grep LS Bash Agent
 ---
 
 # /designer:architect
@@ -44,6 +44,10 @@ allowed-tools: Read Write Edit MultiEdit Glob Grep LS Bash
 
 生成、修改或核查均按[逐文件核查](references/design-audit.md)执行 `audit_design.py --view check`，核实模板、完整渲染、反例与实际断言。按[检查项](references/checklist.md)读回成稿，用 `document_gate.py --root 项目根` 核对最终集合与引用。复用同版结果，修改后复查，未解决不宣称符合或就绪。
 
-交付位置、范围、依据、方案、核验与实施就绪结论。逐文件说明偏差、缺口和影响，补档另列代码定位、严重度和建议。请用户审核本版，修订后重审。仅设计时止于送审，开发意图未明时一并询问。已有或新设计均须本版审核通过、就绪且获实施授权才交 developer，可沿用“审核后开发”授权。开发会话交验须隔离 validator。
+交付位置、范围、依据、方案、核验与实施就绪结论。逐文件说明偏差、缺口和影响，补档另列代码定位、严重度和建议。请用户审核本版，修订后重审。仅设计时止于送审，开发意图未明时一并询问。已有或新设计均须本版审核通过、就绪且获实施授权，可沿用“审核后开发”授权。
+
+## 审核后继续
+
+条件满足就按[跨角色交接](references/delivery.md#跨角色交接)自动推进。原对话新建独立 developer，明确由其实施、自测并交回。原对话核对候选后按授权另起独立 validator，等待并汇总。实现或测试缺陷优先唤回原 developer，设计变更由本会话修订送审。无需用户再调用下一个 skill。
 
 用 skill 真实目录的 `sh "$skill_dir/scripts/run" 脚本名.py 参数…`。只读、禁安装、禁联网或缓存不可写时在脚本名前加 `--no-install`。指定 `AGENT_TOOLS_PYTHON` 时仅用该解释器。[工具环境](../../README.md#python-工具环境)受限时等价复核并说明缺口。
