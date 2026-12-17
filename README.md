@@ -25,7 +25,7 @@ flowchart TB
     audit -->|返回结论和证据| result["原对话汇总交付"]
 ```
 
-**原对话协调。** 设计通过后，原对话先把需求原文、最新决定、限制和已审版本交给独立 developer。自测完成后再从原对话启动独立 validator。两者分别读必要材料，不继承上个角色的聊天历史。实现或测试退回时优先找原 developer 修复，再换全新 validator 复验。设计内容变化须重新审核，原范围开发授权可沿用。详见[跨角色交接](shared/references/delivery.md#跨角色交接)。
+**原对话协调。** 设计通过后，原对话先把需求原文、最新决定、限制和已审版本交给独立 developer。自测完成后再从原对话启动独立 validator。两者分别读必要材料，不继承上个角色的聊天历史。原对话等待交回后[核对候选与证据](plugins/designer/skills/architect/references/checklist.md#协调核对)，遇到改向、求助或异常及时介入。实现或测试退回时优先找原 developer 修复，再换全新 validator 复验。设计内容变化须重新审核，原范围开发授权可沿用。详见[跨角色交接](shared/references/delivery.md#跨角色交接)。
 
 **设计迭代。** 按实际风险说明跨入口约束、状态生效时点、失败后影响和可重试条件。已有用例保留 ID，允许空号。可从[设计影响查询](plugins/designer/skills/architect/references/design-audit.md#迭代影响与编号)定位待修改及仅需回归的功能、接口、用例、实施步骤和验收条件。[六个示例](plugins/designer/skills/architect/references/conditional-design.md#按场景取例)按需取用。
 
